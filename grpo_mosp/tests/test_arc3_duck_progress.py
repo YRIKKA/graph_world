@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -74,9 +75,10 @@ class OfflineGame:
 
     def set_state(self, state, color=0):
         won = state == self.engine.GameState.WIN
+        completed = self.number_of_levels if won else self.game_run.levels_completed
         self.current_state = SimpleNamespace(
-            raw=SimpleNamespace(state=state, guid="game-guid", levels_completed=int(won), full_reset=False),
-            frame=SimpleNamespace(data=[[color]]), won=won, levels_completed=int(won), just_won_level=won,
+            raw=SimpleNamespace(state=state, guid="game-guid", levels_completed=completed, full_reset=False),
+            frame=SimpleNamespace(data=[[color]]), won=won, levels_completed=completed, just_won_level=won,
             available_actions=[self.engine.GameAction.ACTION1.value],
         )
 
@@ -93,6 +95,8 @@ class OfflineGame:
         return self.current_state
 
     def finish_game(self):
+        if self.game_run.state == "playing":
+            self.game_run.state = "gave_up"
         self.game_run.final_score = float(self.game_run.levels_completed)
 
 
@@ -103,8 +107,10 @@ def sandbox(*, code, timeout_seconds, initial_state, action_handler):
     return {"stdout": str(initial_state["last_action_result"])}
 
 
-def run_games(duck, tmp_path, games, analyzers):
-    solver = duck.solver(label="test-duck", concurrency=1, analyzer_factory=lambda game, index: analyzers[index])
+def run_games(duck, tmp_path, games, analyzers, **solver_kwargs):
+    solver = duck.solver(
+        label="test-duck", concurrency=1, analyzer_factory=lambda game, index: analyzers[index], **solver_kwargs,
+    )
     solver.job_dir = tmp_path
     asyncio.run(solver._run_games(games))
 
@@ -189,6 +195,38 @@ def test_preflight_has_no_cooperative_yield(duck, tool_clock, monkeypatch, tmp_p
     assert "yield_seconds: disabled" in transcript
 
 
+def test_wallclock_format_in_native_reports(duck, tmp_path):
+    from taaf import diagnostics
+    from taaf.game import GameRun
+
+    from ..run_artifacts import console_log
+    from ..experiment_arc3.duck.reporting import ReportingBenchmark, wallclock_reporting
+
+    benchmark = ReportingBenchmark(label="offline", job_dir=tmp_path)
+    benchmark.start_time = datetime(2026, 11, 26)
+    benchmark.end_time = benchmark.start_time + timedelta(seconds=3661)
+    benchmark.game_runs = [
+        GameRun(game_id="test", number_of_levels=1, base_actions_per_level=None,
+                state="gave_up", final_score=0.0, final_wallclock_seconds=90061.6)
+    ]
+    original_renderer = diagnostics.run_summary_text
+    log_path = tmp_path / "log.txt"
+
+    with console_log(log_path), wallclock_reporting():
+        benchmark._generate_diagnostics()
+        print(diagnostics.run_summary_text(benchmark))
+
+    log = log_path.read_text()
+    summary = (tmp_path / "summary.txt").read_text()
+    for output in (log, summary):
+        assert "total wallclock: 25:01:02\n" in output
+        assert "duration:  01:01:01\n" in output
+    assert "regenerated diagnostics" in log
+    assert "Duration: <code>01:01:01</code>" in (tmp_path / "diagnostics.html").read_text()
+    assert benchmark.game_runs[0].final_wallclock_seconds == 90061.6
+    assert diagnostics.run_summary_text is original_renderer
+
+
 def test_transport_retry_counts_toward_cap():
     post = Mock(side_effect=requests.ConnectionError("test transport failure"))
     client = evaluation.ModelClient("http://unused", {}, deadline=True, post=post, accepted_move_cap=2)
@@ -219,12 +257,79 @@ def test_request_stops_at_five_minute_watchdog(monkeypatch, deadline):
 
     client = evaluation.ModelClient("http://unused", {}, deadline=deadline, post=post)
     clock.now = 297.0
-    with pytest.raises(move_budget.NoGameProgress, match="no accepted move for 300 seconds"):
+    with pytest.raises(move_budget.NoGameProgress, match="no accepted move for 00:05:00"):
         if deadline:
             client.deadline_completion({}, lambda event: None)
         else:
             client.legacy_completion({}, None)
     assert client.model_calls == 1
+
+
+@pytest.mark.parametrize("deadline", [False, True])
+def test_game_budget_spans_level_clear_and_recovery(duck, monkeypatch, tmp_path, deadline):
+    from inference.framework import solver
+    from ..experiment_arc3.duck import level_budget, native_policy
+
+    clock = SimpleNamespace(now=time.monotonic())
+    fake_time = SimpleNamespace(monotonic=lambda: clock.now)
+    for module in (evaluation, level_budget, move_budget, native_policy, solver):
+        monkeypatch.setattr(module, "time", fake_time)
+    play = level_budget.LevelSession.play
+
+    def play_with_clock(session):
+        clock.now = session.started_at
+        play(session)
+
+    monkeypatch.setattr(level_budget.LevelSession, "play", play_with_clock)
+    monkeypatch.setattr(duck.tool_agent, "run_sandboxed_python", sandbox)
+    game = OfflineGame(duck.engine, "game-budget")
+    game.number_of_levels = game.game_run.number_of_levels = 2
+    game.game_run.actions_per_level = [0, 0]
+    states = iter([duck.engine.GameState.NOT_FINISHED, duck.engine.GameState.GAME_OVER,
+                   duck.engine.GameState.NOT_FINISHED])
+
+    def execute_action(action, **kwargs):
+        game.game_run.history.append(action.id)
+        cleared = len(game.game_run.history) == 1
+        if cleared:
+            game.game_run.levels_completed = 1
+        game.set_state(next(states))
+        game.current_state.just_won_level = cleared
+        return game.current_state
+
+    game.execute_action = execute_action
+    timeouts = []
+
+    def post(_url, *, json, timeout, headers=None):
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            clock.now += 8
+            return tool_reply("act")
+        if len(timeouts) == 2:
+            clock.now += 7
+            return tool_reply("act")
+        if deadline:
+            assert float(headers[evaluation.DEADLINE_HEADER]) == pytest.approx(clock.now + timeout, rel=0, abs=0.01)
+            clock.now += timeout
+            return SimpleNamespace(
+                ok=False, status_code=504, reason="generation deadline",
+                json=lambda: {"error": {"code": "generation_deadline"}},
+            )
+        clock.now += timeout
+        raise requests.Timeout("game deadline")
+
+    client = evaluation.ModelClient("http://unused", duck.config, deadline=deadline, post=post)
+    analyzer = duck.policy(client, "http://unused")
+    run_games(duck, tmp_path, [game], [analyzer], max_runtime_s_per_game=20)
+
+    assert timeouts == pytest.approx([20, 12, 5], abs=0.01)
+    assert game.game_run.history == [
+        duck.engine.GameAction.ACTION1, duck.engine.GameAction.ACTION1, duck.engine.GameAction.RESET,
+    ]
+    assert game.level_retries == {2: 1}
+    assert game.game_run.levels_completed == 1
+    assert game.game_run.state == "gave_up"
+    assert game.game_run.solver_note == "game_time_limit: 00:00:20 total gameplay"
 
 
 def test_automatic_reset_refreshes_tool_state_without_renewing_watchdog(duck, monkeypatch, tmp_path):
@@ -260,6 +365,8 @@ def test_automatic_reset_refreshes_tool_state_without_renewing_watchdog(duck, mo
                                      duck.engine.GameAction.ACTION1]
     assert refresh.call_count == 1
     assert renew.call_count == 2
+    transcript = (tmp_path / "transcripts/reset_p0.txt").read_text()
+    assert "previous attempt 00:00:" in transcript
 
 
 def test_trim_preserves_current_task_and_latest_tool_exchange(duck):

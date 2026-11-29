@@ -34,6 +34,7 @@ from ..experiment_downstream_tasks.checkpoints import (
     serve_checkpoint,
 )
 from ..run_artifacts import artifact_environment
+from .durations import format_duration
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -622,14 +623,6 @@ def read_game_score(card, game_id, guid):
         return None
     return next((game for game in card.environments
                  if game.id == game_id or (guid and any(entry.guid == guid for entry in game.runs))), None)
-
-
-def format_duration(seconds):
-    if seconds is None:
-        return "—"
-    minutes, seconds = divmod(round(seconds), 60)
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def print_game(console, result):

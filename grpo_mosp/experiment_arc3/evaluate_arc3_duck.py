@@ -32,8 +32,9 @@ from .duck.adapter import load_duck
 from .duck.install import REVISION, UPSTREAM, runner_installed
 from .duck.move_budget import ACCEPTED_MOVE_TIMEOUT, DEFAULT_ACCEPTED_MOVE_CAP, AcceptedMoveBudget
 from .duck.vllm_backend import serve_vllm, vllm_post
+from .durations import format_duration
 from .evaluate_arc3 import (
-    DIFFICULTIES, REPO, load_difficulties, new_run, print_game, select_games,
+    DIFFICULTIES, DUCK_GAME_TIMEOUT, REPO, load_difficulties, new_run, print_game, select_games,
     show_summary, summarize_games, write_json,
 )
 
@@ -45,7 +46,7 @@ PROMPT = (
 )
 GENERATION_TIMEOUT = 230
 REQUEST_TIMEOUT = 240
-GAME_TIMEOUT = 2 * 60 * 60
+GAME_TIMEOUT = DUCK_GAME_TIMEOUT
 PREFLIGHT_TIMEOUT = 600
 DUCK_GAMEPLAY_YIELD_SECONDS = 60
 DEFAULT_REASONING_EFFORT = "medium"
@@ -64,10 +65,6 @@ class Condition:
 
 class InferenceFailure(RuntimeError):
     """A decision could not be completed within the inference policy."""
-
-    def __init__(self, message, *, budget_limited=False):
-        super().__init__(message)
-        self.budget_limited = budget_limited
 
 
 def decode_move(content, available):
@@ -134,19 +131,16 @@ class ModelClient:
         import requests
 
         decision_end = None if request_timeout_seconds is None else time.monotonic() + request_timeout_seconds
-        response_margin = self.request_timeout - self.generation_timeout
         for attempt in (1, 2):
             started = time.monotonic()
             timeout = self.request_timeout
             if decision_end is not None:
                 timeout = min(timeout, max(0.0, decision_end - started))
             if timeout <= 0:
-                raise InferenceFailure("decision_budget_expired: no time left for a transport retry",
-                                       budget_limited=True)
-            generation_seconds = min(self.generation_timeout, timeout - min(response_margin, timeout / 2))
+                raise InferenceFailure("decision_budget_expired: no time left for a transport retry")
             self.move_budget.begin_call()
-            deadline = min(started + generation_seconds, self.move_budget.deadline)
             timeout = min(timeout, self.move_budget.deadline - started)
+            deadline = started + min(self.generation_timeout, timeout)
             tokens = 0
             reason = "transport_error"
             transport_error = None
@@ -162,10 +156,7 @@ class ModelClient:
                     error = reply.get("error", {})
                     reason = error.get("code") or f"http_{response.status_code}"
                     self.move_budget.check_time()
-                    raise InferenceFailure(
-                        f"{reason}: {error.get('message', response.reason)}",
-                        budget_limited=reason == "generation_deadline" and generation_seconds < self.generation_timeout,
-                    )
+                    raise InferenceFailure(f"{reason}: {error.get('message', response.reason)}")
                 choice = reply["choices"][0]
                 reason = choice["finish_reason"]
                 self.move_budget.check_time()
@@ -503,18 +494,17 @@ def run_preflight(args, config, game, run_dir, endpoint, condition):
         write_json(run_dir / "preflight.json", report)
         for event in report["attempts"]:
             print(f"Preflight {game_id} call {event['call']} attempt {event['attempt']} · "
-                  f"{event['elapsed_seconds']:.2f}s · "
+                  f"{format_duration(event['elapsed_seconds'])} · "
                   f"{event['generated_tokens']} generated tokens · {event['stop_reason']}", flush=True)
-        print(f"Preflight {game_id} {report['status']} · {report['elapsed_seconds']:.2f}s", flush=True)
+        print(f"Preflight {game_id} {report['status']} · {format_duration(report['elapsed_seconds'])}", flush=True)
 
 
 def run_benchmark(config, args, games, run_dir, endpoint, condition):
     from rich.console import Console
-    from taaf.benchmark import Benchmark
     from taaf.deploy_inline import InlineTarget
 
     from .duck.level_budget import LevelBudgetSolver
-    from .duck.reporting import ReportingGame
+    from .duck.reporting import ReportingBenchmark, ReportingGame, wallclock_reporting
 
     console = Console(file=sys.stdout, width=168, force_terminal=False)
     results = {}
@@ -557,13 +547,13 @@ def run_benchmark(config, args, games, run_dir, endpoint, condition):
         label=label, model=condition.model,
         analyzer_timeout=args.request_timeout,
         max_actions_per_game=environment["max_steps"],
-        level_timeout=args.game_timeout, bounded_recovery=args.bounded_recovery,
+        max_runtime_s_per_game=args.game_timeout, bounded_recovery=args.bounded_recovery,
         concurrency=args.concurrent_jobs,
         save_request_logs=config["analyzer"]["save_request_logs"],
         kaggle_enable_vllm=False,
         analyzer_factory=make_analyzer,
     )
-    benchmark = Benchmark(
+    benchmark = ReportingBenchmark(
         label=label, games=[
             ReportingGame(env_name=game_id, arcade_spec=arcade, opening_frame=frame,
                           human_actions=baselines, title=title)
@@ -573,14 +563,14 @@ def run_benchmark(config, args, games, run_dir, endpoint, condition):
     )
     # Match the official inline CLI's per-wave budget and teardown buffer.
     waves = math.ceil(len(games) * args.n_passes / args.concurrent_jobs)
-    max_levels = max(frame.win_levels for frame, _, _ in games.values())
-    pass_budget = args.game_timeout * max_levels * (1 + args.bounded_recovery)
+    pass_budget = args.game_timeout
     if args.deadline:
         pass_budget += args.preflight_timeout
     target = InlineTarget(max_runtime_s=pass_budget * waves + 10 * 60)
     run_error = None
     try:
-        asyncio.run(benchmark.deploy(target))
+        with wallclock_reporting():
+            asyncio.run(benchmark.deploy(target))
     except KeyboardInterrupt:
         run_error = "KeyboardInterrupt"
         raise
@@ -733,9 +723,9 @@ def main():
     parser.add_argument("--request-timeout", type=positive_int, default=REQUEST_TIMEOUT, metavar="SECONDS",
                         help="Client timeout per inference request (default: %(default)s).")
     parser.add_argument("--game-timeout", type=positive_int, default=GAME_TIMEOUT, metavar="SECONDS",
-                        help="Wall-clock budget per level attempt (default: %(default)s).")
+                        help="Total wall-clock gameplay budget per game (default: %(default)s).")
     parser.add_argument("--bounded-recovery", type=nonnegative_int, default=2, metavar="N",
-                        help="Maximum retries per level after timeout or game over (default: %(default)s).")
+                        help="Maximum retries per level after game over (default: %(default)s).")
     parser.add_argument("--accepted-move-cap", type=positive_int, default=DEFAULT_ACCEPTED_MOVE_CAP, metavar="N",
                         help="Maximum model calls without an accepted move (default: %(default)s). "
                              "A no-move interval is also limited to five minutes.")
@@ -872,7 +862,7 @@ def main():
             "reasoning_effort": args.reasoning_effort[0] if len(args.reasoning_effort) == 1 else None,
             "reasoning_efforts": args.reasoning_effort,
             "request_timeout_seconds": args.request_timeout,
-            "level_timeout_seconds": args.game_timeout,
+            "game_timeout_seconds": args.game_timeout,
             "bounded_recovery_per_level": args.bounded_recovery,
             "accepted_move_cap": args.accepted_move_cap,
             "accepted_move_timeout_seconds": ACCEPTED_MOVE_TIMEOUT,

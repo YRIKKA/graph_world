@@ -18,7 +18,8 @@ from ...experiment_downstream_tasks.serve_qwen import DEADLINE_ERROR, DEADLINE_H
 
 
 @contextmanager
-def serve_vllm(python, snapshot, name, log, *, context_limit, concurrent_jobs, family="qwen", adapter=None):
+def serve_vllm(python, snapshot, name, log, *, context_limit, concurrent_jobs, family="qwen", adapter=None,
+               plain_completion=False, max_lora_rank=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -30,25 +31,32 @@ def serve_vllm(python, snapshot, name, log, *, context_limit, concurrent_jobs, f
         "CONDA_PREFIX": str(prefix), "CONDA_DEFAULT_ENV": prefix.name,
         "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1",
     }
+    if plain_completion:
+        env.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
     if not env.get("CUDA_HOME"):
         compiler = next(prefix.glob("lib/python*/site-packages/nvidia/cu*/bin/nvcc"), None)
         if compiler is not None:
             env["CUDA_HOME"] = str(compiler.parent.parent)
     inkling = family == "inkling"
-    served_base = "qwen-frozen" if adapter is not None else name
+    served_base = name
+    if adapter is not None:
+        served_base = f"{name}-base" if plain_completion else "qwen-frozen"
     command = [
         python, "-B", "-m", "vllm.entrypoints.cli.main", "serve", str(snapshot),
         "--host", "127.0.0.1", "--port", str(port), "--served-model-name", served_base,
         "--dtype", "bfloat16", "--generation-config", "vllm",
         "--max-model-len", str(context_limit), "--max-num-seqs", str(concurrent_jobs),
-        "--no-enable-prefix-caching", "--enable-auto-tool-choice",
-        "--tool-call-parser", "inkling" if inkling else "qwen3_coder",
-        "--reasoning-parser", "inkling" if inkling else "qwen3",
     ]
-    if not inkling:
-        command.extend(["--quantization", "bitsandbytes"])
+    if not plain_completion:
+        command.extend(["--no-enable-prefix-caching", "--enable-auto-tool-choice",
+                        "--tool-call-parser", "inkling" if inkling else "qwen3_coder",
+                        "--reasoning-parser", "inkling" if inkling else "qwen3"])
+        if not inkling:
+            command.extend(["--quantization", "bitsandbytes"])
     if adapter is not None:
         command.extend(["--enable-lora", "--lora-modules", f"{name}={adapter}"])
+        if max_lora_rank is not None:
+            command.extend(["--max-lora-rank", str(max_lora_rank)])
     with ExitStack() as stack, log.open("w", encoding="utf-8") as stream:
         if not env.get("VLLM_RPC_BASE_PATH"):
             # vLLM appends a UUID to this path for each Unix socket.

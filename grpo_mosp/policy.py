@@ -29,10 +29,11 @@ def masked_logps(logits, allowed, temperature=1.0):
 
 
 class ConstrainedPolicy:
-    def __init__(self, model, tokenizer, context_limit=32768, temperature=1.0, enable_thinking=None, history_format='full', reasoning_effort='xhigh', preserve_thinking=False):
+    def __init__(self, model, tokenizer, context_limit=32768, temperature=1.0, enable_thinking=None, history_format='full', reasoning_effort='xhigh', preserve_thinking=False, token_sampler=None):
         if temperature <= 0:
             raise ValueError('temperature must be positive')
         self.model, self.tokenizer = model, tokenizer
+        self.token_sampler = token_sampler
         self.context_limit, self.temperature = context_limit, temperature
         self.enable_thinking = enable_thinking
         options = thinking_options(dict(reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking))
@@ -102,6 +103,10 @@ class ConstrainedPolicy:
                 # Forced schema tokens have exactly probability one; avoid a forward.
                 if len(allowed)==1:
                     token, logp = allowed[0], 0.0
+                elif self.token_sampler is not None:
+                    token, logp = self.token_sampler(context+decision.tokens, allowed, self.temperature)
+                    if token not in allowed:
+                        raise ValueError('Inference backend returned a token outside the legal trie children')
                 else:
                     ids = torch.tensor([context+decision.tokens], device=self.device)
                     logits = self.model(input_ids=ids, use_cache=False, logits_to_keep=1).logits[0,-1]

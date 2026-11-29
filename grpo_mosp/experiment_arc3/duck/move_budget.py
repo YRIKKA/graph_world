@@ -2,6 +2,8 @@
 
 import time
 
+from ..durations import format_duration
+
 DEFAULT_ACCEPTED_MOVE_CAP = 16
 ACCEPTED_MOVE_TIMEOUT = 300
 
@@ -24,7 +26,7 @@ class AcceptedMoveBudget:
 
     def check_time(self):
         if self.time_expired():
-            raise NoGameProgress(f"no_game_progress: no accepted move for {ACCEPTED_MOVE_TIMEOUT} seconds")
+            raise NoGameProgress(f"no_game_progress: no accepted move for {format_duration(ACCEPTED_MOVE_TIMEOUT)}")
 
     def check(self):
         self.check_time()

@@ -113,7 +113,8 @@ class IsomorphismIndex:
 
 def excluded_paths(config):
     paths = set(config['excluded_datasets'])
-    paths.add(config['validation_dataset'])
+    if config.get('validation_dataset'):
+        paths.add(config['validation_dataset'])
     if config.get('pilot_suite'):
         paths.add(config['pilot_suite'])
     for run in config['training_runs']:
@@ -421,7 +422,8 @@ def limited_policy(policy, config):
     class Limited(ConstrainedPolicy):
         def __init__(self):
             super().__init__(policy.model, policy.tokenizer, policy.context_limit, policy.temperature, policy.enable_thinking, policy.history_format,
-                             policy.reasoning_effort, policy.preserve_thinking)
+                             policy.reasoning_effort, policy.preserve_thinking,
+                             token_sampler=policy.token_sampler)
             self.generated = self.action_generated = 0
         def sample(self, context, candidates):
             try:

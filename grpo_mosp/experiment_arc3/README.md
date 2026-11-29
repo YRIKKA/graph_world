@@ -108,8 +108,8 @@ executable. Both models use a shared context cap and send reasoning effort
 through their respective native templates.
 
 The defaults use Tufa's 25 versioned public games, 20 passes per game, and
-32 workers. This evaluator uses a two-hour limit per level attempt and a 240-second
-inference request timeout. The runner uses a 32,768-token context, enables thinking, and
+32 workers. This evaluator gives each game 45 minutes of total gameplay
+and uses a 240-second inference request timeout. The runner uses a 32,768-token context, enables thinking, and
 samples with temperature 0.6, top-p 0.95, and top-k 20. Completions can
 use the remaining context. `--reasoning-effort` accepts `low`, `medium`,
 and `xhigh`, with `easy` accepted as an alias for `low`. It sets the model's
@@ -147,11 +147,11 @@ generation together and closes the vLLM stream at the deadline.
 Override the three budgets in seconds with `--generation-timeout`,
 `--request-timeout`, and `--game-timeout`. Keep the server deadline shorter
 than the client timeout when using `--deadline`. A transport failure gets one
-retry. `--game-timeout` resets on a level advance or level retry.
-`--bounded-recovery N` allows up to two retries per level by default.
-Game over and level-time exhaustion use this allowance. Each retry
-restores the current level and gives it a fresh level budget. A standalone
-request deadline or invalid reply still ends the pass. `--max-output-tokens N` optionally
+retry. `--game-timeout` covers the full game and includes every level and
+recovery reset. `--bounded-recovery N` allows up to two retries per level
+after game over by default. When the game budget expires, the runner
+finalizes the pass with its current score and proceeds to the next game.
+A standalone request deadline or invalid reply still ends the pass. `--max-output-tokens N` optionally
 caps output for a local run and is recorded in the manifest. Omit it to
 keep Tufa's output budget.
 

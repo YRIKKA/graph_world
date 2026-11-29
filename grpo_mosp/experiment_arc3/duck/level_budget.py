@@ -1,4 +1,4 @@
-"""Add level budgets to the pinned Tufa session without changing its play loop."""
+"""Add bounded level recovery and the move watchdog to the pinned Tufa session."""
 
 import time
 from dataclasses import dataclass
@@ -8,7 +8,7 @@ from inference.agent.runtime_state import RUNTIME_STATE_FILENAME
 from inference.agent.tool_agent import AnalyzerTurnResult
 from inference.framework.solver import HarnessSolver, _HarnessGameSession
 
-from .move_budget import NoGameProgress
+from ..durations import format_duration
 
 
 class TimedAnalyzer:
@@ -29,58 +29,38 @@ class TimedAnalyzer:
         if session.should_stop():
             return AnalyzerTurnResult(step_executed=False)
         self.move_budget.check()
-        if session.level_remaining() <= 0:
-            session.restart_level("level_time_limit")
-            return AnalyzerTurnResult(step_executed=False)
         session.analyzing = True
-        budget_expired = False
         try:
             result = self.analyzer.analyze(*args, **kwargs)
-        except NoGameProgress:
-            raise
-        except Exception as error:
-            budget_expired = getattr(error, "budget_limited", False)
-            if not budget_expired and session.level_remaining() > 0:
+        except Exception:
+            if not session.runtime_limit_reached():
                 raise
             result = AnalyzerTurnResult(step_executed=False)
         finally:
             session.analyzing = False
         if not session.should_stop():
             self.move_budget.check()
-            if budget_expired or session.level_remaining() <= 0:
-                session.restart_level("level_time_limit")
-                return AnalyzerTurnResult(step_executed=False)
         return result
 
 
 class LevelSession(_HarnessGameSession):
     analyzing = False
-    level_has_moves = False
 
     def play(self):
-        self.level_started_at = time.monotonic()
+        self.level_attempt_started_at = time.monotonic()
         self.analyzer = TimedAnalyzer(self, self.analyzer)
         super().play()
 
-    def level_remaining(self):
-        return self.solver.level_timeout - (time.monotonic() - self.level_started_at)
-
     def should_stop(self):
         # The response to the final permitted call can still execute a move.
-        return super().should_stop() or (
-            self.analyzing and (self.level_remaining() <= 0 or self.analyzer.move_budget.time_expired())
-        )
+        return super().should_stop() or (self.analyzing and self.analyzer.move_budget.time_expired())
 
-    def request_timeout_seconds(self):
-        job_remaining = super().request_timeout_seconds()
-        remaining = max(0.001, self.level_remaining())
-        return remaining if job_remaining is None else min(remaining, job_remaining)
-
-    def timing_payload(self):
-        return {
-            **super().timing_payload(),
-            "time_remaining_seconds": max(0.0, self.level_remaining()),
-        }
+    def _finish_if_needed(self):
+        run = self.game.game_run
+        if (run is not None and run.state == "playing" and not self.stop_event.is_set()
+                and self.runtime_limit_reached()):
+            run.solver_note = f"game_time_limit: {format_duration(self.solver.max_runtime_s_per_game)} total gameplay"
+        super()._finish_if_needed()
 
     def _execute_action(self, action, **kwargs):
         if self.analyzing and action.id == GameAction.RESET:
@@ -92,8 +72,7 @@ class LevelSession(_HarnessGameSession):
         else:
             self.analyzer.move_budget.accepted_move()
         if self.game.current_state.levels_completed > completed:
-            self.level_started_at = time.monotonic()
-            self.level_has_moves = False
+            self.level_attempt_started_at = time.monotonic()
             run = self.game.game_run
             baselines = run.base_actions_per_level
             human_actions = baselines[completed] if baselines else "unavailable"
@@ -105,33 +84,25 @@ class LevelSession(_HarnessGameSession):
                 f"partial RHAE {partial_rhae}"
             )
             print(message, flush=True)
-        else:
-            self.level_has_moves = action.id != GameAction.RESET
         return payload
 
     def _execute_auto_reset(self):
-        self.restart_level("game_over")
-
-    def restart_level(self, reason):
         before = self.game.current_state.raw
         level = before.levels_completed + 1
         used = self.game.level_retries.get(level, 0)
         limit = self.solver.bounded_recovery
         if used >= limit:
-            raise RuntimeError(f"{reason}: level {level} exhausted after {used}/{limit} retries")
-        elapsed = time.monotonic() - self.level_started_at
-        # With no moves the level is already at its starting board. A wire
-        # RESET at that point can mean a full-game reset on the hosted API.
-        if self.level_has_moves or reason == "game_over":
-            super()._execute_auto_reset()
-            after = self.game.current_state.raw
-            if (after.guid != before.guid or after.levels_completed != before.levels_completed
-                    or after.full_reset or after.state is not GameState.NOT_FINISHED):
-                raise RuntimeError(f"{reason}: ARC did not restart level {level} in the same game")
-        self.level_started_at = time.monotonic()
+            raise RuntimeError(f"game_over: level {level} exhausted after {used}/{limit} retries")
+        elapsed = time.monotonic() - self.level_attempt_started_at
+        super()._execute_auto_reset()
+        after = self.game.current_state.raw
+        if (after.guid != before.guid or after.levels_completed != before.levels_completed
+                or after.full_reset or after.state is not GameState.NOT_FINISHED):
+            raise RuntimeError(f"game_over: ARC did not restart level {level} in the same game")
+        self.level_attempt_started_at = time.monotonic()
         self.game.level_retries[level] = used + 1
         message = (f"{self.game.game_id} · pass {self.pass_index + 1} · level {level} · "
-                   f"retry {used + 1}/{limit} · {reason} · previous attempt {elapsed:.2f}s")
+                   f"retry {used + 1}/{limit} · game_over · previous attempt {format_duration(elapsed)}")
         print(message, flush=True)
         with self.transcript_path.open("a", encoding="utf-8") as stream:
             stream.write(message + "\n")
@@ -139,7 +110,6 @@ class LevelSession(_HarnessGameSession):
 
 @dataclass
 class LevelBudgetSolver(HarnessSolver):
-    level_timeout: int = 7200
     bounded_recovery: int = 2
 
     def _play_one(self, game, index, pass_index, local_server=None):

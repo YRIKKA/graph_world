@@ -1,14 +1,59 @@
-"""Prepare native Tufa game records, then open live sessions at play time."""
+"""Adapt Tufa game records and human-readable reports for local evaluation."""
 
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Lock
 
 from arcengine import FrameDataRaw, GameAction
+from taaf.benchmark import Benchmark
 from taaf.game import GameState
 from taaf.game_api import GameAPI
+
+from ..durations import format_duration
+
+
+@contextmanager
+def wallclock_reporting():
+    """Use the same elapsed-time format in TAAF's console and file reports."""
+    from taaf import diagnostics
+
+    original_summary = diagnostics.run_summary_text
+    original_duration = diagnostics._format_duration
+
+    def run_summary_text(benchmark):
+        summary = original_summary(benchmark)
+        total = sum(diagnostics._total_wallclock(run) for run in benchmark.game_runs)
+        return "\n".join(
+            f"total wallclock: {format_duration(total)}" if line.startswith("total wallclock: ") else line
+            for line in summary.split("\n")
+        )
+
+    def format_timedelta(duration):
+        return format_duration(duration.total_seconds())
+
+    diagnostics.run_summary_text = run_summary_text
+    diagnostics._format_duration = format_timedelta
+    try:
+        yield
+    finally:
+        diagnostics.run_summary_text = original_summary
+        diagnostics._format_duration = original_duration
+
+
+class ReportingBenchmark(Benchmark):
+    def _generate_diagnostics(self):
+        if self.job_dir is None:
+            return
+        from taaf import diagnostics
+
+        started = time.monotonic()
+        diagnostics.generate_run_html(self, self.job_dir / "diagnostics.html")
+        diagnostics.generate_run_summary_txt(self, self.job_dir / "summary.txt")
+        elapsed = format_duration(time.monotonic() - started)
+        print(f"benchmark: regenerated diagnostics in {self.job_dir} in {elapsed}")
 
 
 _reset_lock = Lock()

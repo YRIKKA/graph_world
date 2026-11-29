@@ -127,7 +127,10 @@ class NativeDuckAnalyzer(tool_agent.ToolAgent):
 
     def _dispatch_tool(self, state_path, name, arguments):
         timeout = self._python_timeout
-        remaining = self.move_budget.deadline - time.monotonic()
+        deadline = self.move_budget.deadline
+        if self._analysis_deadline is not None:
+            deadline = min(deadline, self._analysis_deadline)
+        remaining = deadline - time.monotonic()
         # The upstream Python worker accepts timeouts in whole seconds.
         self._python_timeout = min(timeout, max(1, int(remaining)))
         try:

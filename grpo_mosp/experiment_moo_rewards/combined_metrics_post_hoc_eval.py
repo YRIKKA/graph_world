@@ -596,10 +596,45 @@ def print_results(summary, fractions, agents, condition, modes):
                     *[f'{100*indexed[agent][key]:.2f}%' for key in RANK_COLUMNS]] for agent in agents])
 
 
+def summarize_settings(rows, agents):
+    """Report actual k and traversal budgets within each mode, domain and difficulty."""
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row['mode'], row['k'], row['B']].append(row)
+    summary = []
+    for (mode, k, budget), tasks in sorted(grouped.items()):
+        strata = defaultdict(list)
+        for task in tasks:
+            strata[task['domain'], task['difficulty'], task['agent_id']].append(task)
+            strata[task['domain'], 'all', task['agent_id']].append(task)
+        records = []
+        for domain in DOMAINS:
+            for difficulty in ('all', 'easy', 'hard'):
+                for agent in agents:
+                    items = strata[domain, difficulty, agent]
+                    if not items:
+                        continue
+                    record = dict(mode=mode, k=k, B=budget, domain=domain, difficulty=difficulty,
+                                  agent_id=agent, evaluation_settings=len(items))
+                    record.update({metric: stratified_mean(items, metric) for metric, _ in METRICS})
+                    records.append(record)
+        table(f'Model performance by setting | {mode} | k={k} | B={budget}',
+              ['Domain', 'Difficulty', 'Model', 'Tasks', 'Validity', 'IGD+ score', 'HV ratio',
+               'Min Jaccard', 'Pareto fraction', 'Combined'],
+              [[row['domain'], row['difficulty'], row['agent_id'], row['evaluation_settings'],
+                *[f'{row[metric]:.6f}' for metric, _ in METRICS]] for row in records])
+        summary.extend(records)
+    return summary
+
+
 def main(run=DEFAULT_RUN, output=None):
     run = Path(run).expanduser().resolve()
     output = Path(output).expanduser().resolve() if output else run/'combined_metrics_post_hoc_eval'
-    config, agents, condition, graphs, tasks, sources, hashes = load_evaluation(run)
+    return run_analysis(run, output, load_evaluation(run))
+
+
+def run_analysis(run, output, evaluation, *, include_setting_tables=False):
+    config, agents, condition, graphs, tasks, sources, hashes = evaluation
     output.mkdir(parents=True, exist_ok=True)
     # Refresh only this generated analysis log; original experiment logs are untouched.
     log_path = output/'log_combined_metrics.txt'
@@ -646,6 +681,8 @@ def main(run=DEFAULT_RUN, output=None):
                         metric=metric, value=row[metric], **credits[agent]))
         summary, fractions = summarize(rows, rank_rows, agents, condition, config['modes'])
         print_results(summary, fractions, agents, condition, config['modes'])
+        if include_setting_tables:
+            write_csv(output/'metric_summary_by_setting.csv', summarize_settings(rows, agents))
         stratum_ranks, stratum_fractions = rank_evaluation_strata(summary, agents, condition, config['modes'])
         for mode in ('all_modes', *config['modes']):
             for metric, title in METRICS:

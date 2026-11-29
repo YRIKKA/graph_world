@@ -63,6 +63,8 @@ def _snapshot(spec):
     from huggingface_hub import snapshot_download
     # Load by local immutable snapshot so Unsloth cannot redirect the model name
     # to a different parent checkpoint or use a moving tokenizer revision.
+    if spec.get('snapshot'):
+        return str(Path(spec['snapshot']).resolve(strict=True))
     if Path(spec['model']).is_dir():
         return str(Path(spec['model']).resolve())
     return snapshot_download(spec['model'], revision=spec['revision'],
