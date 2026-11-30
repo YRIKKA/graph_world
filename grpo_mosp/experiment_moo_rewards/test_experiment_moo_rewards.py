@@ -24,7 +24,7 @@ def test_legacy_suite_checks_relocated_source_digest(tmp_path, monkeypatch):
         'excluded_files': {},
         'graph_images': {},
         'protocol_sources': {},
-        'shaping_sources': {name: record['previous_sha256'][0] for name, record in migrations.items()},
+        'shaping_sources': {'moo_rewards.py': migrations['moo_rewards.py']['previous_sha256'][0]},
     }
     for filename, key in [('suite.jsonl', 'suite_id'), ('transcripts.jsonl', 'transcripts_id')]:
         path = tmp_path/filename
@@ -87,6 +87,51 @@ def test_configuration_reuse_and_immutability(tmp_path):
     assert existing and reused == settings
     with pytest.raises(ValueError, match='immutable'):
         experiment.resolve(experiment.parser().parse_args(flags + ['--steps', '7']))
+
+
+def test_selected_rewards_are_saved_and_immutable(tmp_path):
+    output = tmp_path/'full_runs/moo_rewards_run_20260101120000'
+    parser = experiment.parser()
+    flags = ['--output', str(output)]
+    chosen = ['valid', 'valid+hypervolume__weighted']
+    root, settings, _ = experiment.resolve(parser.parse_args([*flags, '--rewards', *reversed(chosen)]))
+    _, training, config = experiment.configurations(root, settings)
+    assert config['conditions'] == chosen
+    assert [arm['moo_reward_condition'] for _, arm in training] == chosen
+    launch = Path(training[0][0]).parents[1]/'launch_config.json'
+    launch.parent.mkdir(parents=True)
+    launch.write_text(json.dumps(settings))
+    assert experiment.resolve(parser.parse_args([*flags, '--mode', 'eval']))[1] == settings
+    with pytest.raises(ValueError, match='immutable'):
+        experiment.resolve(parser.parse_args([*flags, '--rewards', 'valid']))
+    with pytest.raises(ValueError, match='distinct'):
+        experiment.resolve(parser.parse_args(['--rewards', 'valid', 'valid']))
+
+
+@pytest.mark.parametrize(('preset', 'alpha', 'layers', 'experts'),
+                         [('qwen', 16, 8, False), ('unsloth', 8, 0, True)])
+def test_inkling_lora_preset_in_all_training_configs(tmp_path, preset, alpha, layers, experts):
+    from ..model_defaults import INKLING_MODEL, INKLING_REVISION
+
+    output = tmp_path/'full_runs/moo_rewards_run_20260101120000'
+    flags = ['--model', 'inkling-mini', '--lora', preset, '--output', str(output)]
+    parser = experiment.parser()
+    root, settings, _ = experiment.resolve(parser.parse_args(flags))
+    assert (settings['model'], settings['revision']) == (INKLING_MODEL, INKLING_REVISION)
+    _, training, config = experiment.configurations(root, settings)
+    assert len(training) == 8
+    for _, arm in training:
+        assert (arm['lora'], arm['lora_rank'], arm['lora_alpha']) == (preset, 8, alpha)
+        assert (arm['lora_last_layers'], arm['lora_mlp']) == (layers, experts)
+        assert arm['initial_checkpoint'] == config['initial_checkpoint']
+    assert config['initial_checkpoint']['loading']['reasoning_effort'] == 'none'
+    launch = Path(training[0][0]).parents[1]/'launch_config.json'
+    launch.parent.mkdir(parents=True)
+    launch.write_text(json.dumps(settings))
+    assert experiment.resolve(parser.parse_args(['--mode', 'eval', '--output', str(output)]))[1] == settings
+    other = 'qwen' if preset == 'unsloth' else 'unsloth'
+    with pytest.raises(ValueError, match='immutable'):
+        experiment.resolve(parser.parse_args(flags + ['--lora', other]))
 
 
 def test_shell_dry_run():
@@ -170,19 +215,22 @@ def test_cpu_grpo_uses_additive_rewards(tmp_path, monkeypatch):
     assert not torch.equal(before, model.weight.detach())
 
 
-def test_cpu_evaluation_pairs_all_conditions_against_validity(tmp_path):
+@pytest.mark.parametrize('selected', [None, ['valid+hypervolume__weighted']])
+def test_cpu_evaluation_pairs_selected_conditions(tmp_path, selected):
     from ..policy import ConstrainedPolicy
     from ..tests.helpers import tiny_model, ByteTokenizer
 
     root = tmp_path/'full_runs/run_20260101120000'
+    selection_flags = ['--rewards', *selected] if selected else []
     args = experiment.parser().parse_args(['--mode', 'prepare', '--output', str(root),
         '--model', 'Synthetic/Moo', '--revision', '0'*40,
         '--backend', 'transformers', '--train-graphs', '3', '--validation-graphs', '1',
         '--steps', '6', '--curriculum-k', '1', '--eval-ks', '1', '--eval-graphs', '10', '--max-paths', '128',
-        '--difficulty-cutoff', '4', '--bootstrap-samples', '3', '--max-task-tokens', '64'])
+        '--difficulty-cutoff', '4', '--bootstrap-samples', '3', '--max-task-tokens', '64', *selection_flags])
     root, settings, _ = experiment.resolve(args)
     root.mkdir(parents=True)
     _, training, config = experiment.configurations(root, settings)
+    evaluation.validate_config(config)
     experiment.base.make_data(root, settings, experiment.configurations(root, settings)[0])
     config['device'] = 'cpu'
     for path, cfg in training:
@@ -205,13 +253,19 @@ def test_cpu_evaluation_pairs_all_conditions_against_validity(tmp_path):
         return ConstrainedPolicy(tiny_model(), ByteTokenizer(), controls['context_limit'])
 
     evaluation.run(config, output, loader)
-    assert len(loaded) == 9 and sum('adapter' not in spec for spec in loaded) == 1
+    conditions = selected or COMBINATIONS
+    assert len(loaded) == len(conditions) + 1 and sum('adapter' not in spec for spec in loaded) == 1
     records = evaluation.summarize(config, output, plots=False)
     assert all(any(row['condition'] == condition and row['reference'] == 'initial'
-                   and row['metric'] == 'S' for row in records) for condition in COMBINATIONS)
-    assert all(any(row['condition'] == condition and row['reference'] == 'valid'
-                   and row['metric'] == 'S' for row in records) for condition in COMBINATIONS if condition != 'valid')
-    assert 'Change vs own validity baseline' in (output/'comparison.md').read_text()
+                   and row['metric'] == 'S' for row in records) for condition in conditions)
+    report = (output/'comparison.md').read_text()
+    if selected:
+        assert {row['reference'] for row in records} == {'initial'}
+        assert '| N/A |' in report
+    else:
+        assert all(any(row['condition'] == condition and row['reference'] == 'valid'
+                       and row['metric'] == 'S' for row in records) for condition in conditions if condition != 'valid')
+    assert 'Change vs own validity baseline' in report
 
 
 def test_eight_distinct_weighted_reward_settings():
@@ -239,12 +293,12 @@ def test_validity_weighting_changes_only_added_rewards(base):
     assert task.reward == pytest.approx(validity + 1)
 
 
-def test_cli_matches_experiment_shaping_exactly():
+def test_shared_cli_options_match_experiment_shaping():
     from ..experiment_shaping import experiment_shaping
 
     shaping = experiment_shaping.parser()
     moo = experiment.parser()
-    assert set(moo._option_string_actions) == set(shaping._option_string_actions)
+    assert set(moo._option_string_actions) == set(shaping._option_string_actions) | {'--lora', '--reference-run', '--rewards'}
     for flag, expected in shaping._option_string_actions.items():
         actual = moo._option_string_actions[flag]
         assert type(actual) is type(expected), flag

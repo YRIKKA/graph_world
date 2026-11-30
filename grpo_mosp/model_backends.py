@@ -41,7 +41,11 @@ def package_versions():
     return result
 
 
-def _nf4_runtime():
+def _nf4_runtime(inkling=False):
+    if inkling:
+        from packaging.version import Version
+        if Version(importlib.metadata.version('transformers')) < Version('5.24.0'):
+            raise RuntimeError('Inkling NF4 needs Transformers 5.24 or newer; see experiment_moo_rewards/README.md')
     # Setting logits mode before importing Unsloth avoids its training-only
     # empty-logits optimization; our loss needs actual constrained probabilities.
     # Eager rewritten forwards keep no-grad collection and differentiable
@@ -51,10 +55,12 @@ def _nf4_runtime():
     os.environ['UNSLOTH_RETURN_HIDDEN_STATES'] = '0'
     try:
         from unsloth import FastModel
-        # Fail early with a dependency error instead of a slow, silent kernel
-        # fallback appearing only after the 27B checkpoint has loaded.
-        from causal_conv1d import causal_conv1d_fn
+        if not inkling:
+            # Fail early if Qwen's linear-attention kernel is missing.
+            from causal_conv1d import causal_conv1d_fn
     except ImportError as error:
+        if inkling:
+            raise RuntimeError('Inkling NF4 requires the runtime in experiment_moo_rewards/README.md') from error
         raise RuntimeError('The NF4 backend requires requirements.txt in an isolated CUDA environment; see docs/NF4_SETUP.md') from error
     return FastModel
 
@@ -120,6 +126,7 @@ def _load_nf4(config, spec, training):
     if not torch.cuda.is_available():
         raise RuntimeError('Unsloth NF4 requires CUDA; CPU environment/evaluator tests remain available')
     contract = spec['loading']
+    inkling = contract.get('chat_template') == 'inkling'
     if contract['compute_dtype'] not in ('bfloat16','float16'):
         raise ValueError('NF4 compute_dtype must be bfloat16 or float16')
     if config.get('device','cuda').split(':')[0] != 'cuda':
@@ -136,7 +143,7 @@ def _load_nf4(config, spec, training):
     minimum = config.get('min_free_gpu_gib',24)
     if free < minimum * 2**30:
         raise RuntimeError(f'NF4 preflight: {free/2**30:.1f} GiB free; require at least {minimum} GiB before loading')
-    FastModel = _nf4_runtime()  # Import before Transformers or PEFT.
+    FastModel = _nf4_runtime(inkling)  # Import before Transformers or PEFT.
     snapshot = _snapshot(spec)
     dtype = getattr(torch,contract['compute_dtype'])
     model, _ = FastModel.from_pretrained(model_name=snapshot, use_exact_model_name=True,
@@ -170,6 +177,8 @@ def _load_nf4(config, spec, training):
         names = [n for n,p in model.named_parameters() if p.requires_grad]
         if not names or any('lora_' not in n for n in names):
             raise RuntimeError('Unexpected trainable parameters outside the LoRA adapters')
+        if inkling and any('.mlp.experts.' in name for name in names) != config.get('lora_mlp', False):
+            raise RuntimeError('Inkling expert LoRA targets do not match the requested preset')
         import re
         indices = [int(m.group(1)) for n in names if (m:=re.search(r'\.layers\.(\d+)\.',n))]
         if last is not None and (not indices or min(indices) < layers-last):

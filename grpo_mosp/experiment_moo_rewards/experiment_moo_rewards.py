@@ -1,4 +1,4 @@
-"""Paired GRPO ablation of eight additive multi-objective terminal rewards.
+"""Paired GRPO ablation of additive multi-objective terminal rewards.
 
 Compare unique-valid count and valid fraction alone, then each with hypervolume,
 IGD+, or both. Every augmented setting uses validity weighting. All conditions share data, seeds, a frozen reference and held-out S.
@@ -19,6 +19,7 @@ if __package__ in (None, ''):
 from .. import figures
 from .. import run_mosp_shaping as runner
 from ..experiment_shaping import experiment_shaping as shaping_experiment
+from ..model_defaults import DEFAULT_MODEL, INKLING_MODEL, INKLING_REVISION
 from ..pipeline_timing import PipelineTiming
 from ..reporting import Progress, training_model_report
 from ..run_artifacts import artifact_environment, model_slug, new_run_directory
@@ -34,6 +35,10 @@ PROFILE = dict(shaping_experiment.PROFILE, steps=40, group_size=4,
     max_task_tokens=4096, early_stopping=False, adaptive_graph_sampling=False)
 # Curricula are opt-in for new runs; saved runs retain their immutable settings.
 PROFILE.pop('graph_curriculum_file', None)
+LORA_PRESETS = {
+    'qwen': dict(lora_rank=8, lora_alpha=16, lora_last_layers=8, lora_mlp=False),
+    'unsloth': dict(lora_rank=8, lora_alpha=8, lora_last_layers=0, lora_mlp=True),
+}
 
 
 def parser():
@@ -45,32 +50,78 @@ def parser():
             action.help += f' [experiment default: {PROFILE[action.dest]}]'
     command.prog = 'experiment_moo_rewards.sh'
     command.description = __doc__
-    command.epilog = ('Fixed conditions: ' + ', '.join(COMBINATIONS) +
+    command.add_argument('--lora', choices=LORA_PRESETS, default=argparse.SUPPRESS,
+        help='Adapter preset. qwen: last eight attention layers, rank 8, alpha 16. '
+             'unsloth: all Inkling attention and expert layers, rank 8, alpha 8. Inkling defaults to qwen.')
+    command.add_argument('--reference-run', type=Path, default=argparse.SUPPRESS,
+        help='Archived Qwen MOO run supplying the launch profile, datasets and held-out suite')
+    command.add_argument('--rewards', nargs='+', choices=COMBINATIONS, metavar='CONDITION',
+        default=argparse.SUPPRESS, help='Train and evaluate only these space-separated reward conditions')
+    for action in command._actions:
+        if action.dest == 'model':
+            action.help = 'Hugging Face checkpoint or inkling-mini for the pinned Inkling 2 Mini NF4 checkpoint'
+    command.epilog = ('Reward conditions (all by default): ' + ', '.join(COMBINATIONS) +
                       '. Defaults: fixed graph settings and k=2; opt in with --curriculum-graph and --curriculum-k 1,2,3. Runtime-limited defaults: 40 groups, group size 4, one seed, 16 train / 4 validation / 20 held-out graphs; use --dry-run to inspect.')
     return command
 
 
 def resolve(args):
-    explicit = vars(args)
+    explicit = vars(args).copy()
+    if explicit.get('model') == 'inkling-mini':
+        explicit['model'] = INKLING_MODEL
     if any(key == 'shaping' or key.startswith('shaping_') for key in explicit):
-        raise ValueError('experiment_moo_rewards fixes all eight reward combinations')
+        raise ValueError('experiment_moo_rewards fixes the reward formulas; select conditions with --rewards')
     output = base.resolve_path(args.output) if args.output is not None else None
     saved_files = list(output.glob('*_trained/moo_rewards/launch_config.json')) if output else []
     if 'model' in explicit:
-        saved_files = [path for path in saved_files if path.parent.parent.name == model_slug(args.model) + '_trained']
+        saved_files = [path for path in saved_files if path.parent.parent.name == model_slug(explicit['model']) + '_trained']
     if len(saved_files) > 1:
         raise ValueError('Multiple models share this run; select --model')
     saved = json.loads(saved_files[0].read_text()) if saved_files else None
     if args.mode == 'eval' and saved is None:
         raise ValueError('--mode eval requires a saved MOO reward experiment')
-    defaults = dict(saved if saved else PROFILE)
+    selected = explicit.get('rewards', (saved or {}).get('rewards', COMBINATIONS))
+    if not selected or set(selected)-set(COMBINATIONS) or len(set(selected)) != len(selected):
+        raise ValueError('--rewards requires distinct canonical reward conditions')
+    rewards = [condition for condition in COMBINATIONS if condition in selected]
+    reference_arg = explicit.get('reference_run', (saved or {}).get('reference_run'))
+    reference = base.resolve_path(reference_arg) if reference_arg is not None else None
+    if reference == output and reference is not None:
+        raise ValueError('--reference-run requires a fresh output directory')
+    if reference and not saved:
+        reference_config = reference / f'{model_slug(DEFAULT_MODEL)}_trained/moo_rewards/launch_config.json'
+        defaults = json.loads(reference_config.read_text())
+        # Only the reference's experimental controls transfer to the new checkpoint.
+        defaults.pop('model')
+        defaults.pop('revision')
+        defaults.pop('backend')
+    else:
+        defaults = dict(saved if saved else PROFILE)
+    model = explicit.get('model', defaults.get('model', DEFAULT_MODEL))
+    inkling = model == INKLING_MODEL
+    preset = explicit.get('lora', defaults.get('lora', 'qwen' if inkling else None))
+    if inkling:
+        defaults.setdefault('revision', INKLING_REVISION)
+        if explicit.get('backend', defaults.get('backend', 'auto')) not in ('auto', 'unsloth_nf4'):
+            raise ValueError('Inkling 2 Mini requires the Unsloth NF4 backend')
+    if preset is not None:
+        if preset == 'unsloth' and not inkling:
+            raise ValueError('--lora unsloth requires --model inkling-mini')
+        if model not in (DEFAULT_MODEL, INKLING_MODEL):
+            raise ValueError('--lora presets require the Qwen or Inkling NF4 checkpoint')
+        fields = LORA_PRESETS[preset]
+        if any(key in explicit and explicit[key] != value for key, value in fields.items()):
+            raise ValueError('--lora conflicts with an explicit LoRA hyperparameter')
+        defaults.update(fields)
     if not saved:
         if 'attempt_multiplier' in explicit: defaults.pop('attempts_per_graph', None)
         if 'training_seeds' in explicit and 'training_runs' not in explicit: defaults.pop('training_runs', None)
-    temp = argparse.Namespace(**{key: value for key, value in explicit.items()
-                                 if key not in ('hypervolume_backend',)})
+    experiment_fields = {'hypervolume_backend', 'lora', 'reference_run', 'rewards'}
+    temp = argparse.Namespace(**{key: value for key, value in explicit.items() if key not in experiment_fields})
     for key, value in defaults.items():
-        if key not in explicit and key not in ('hypervolume_backend',):
+        if key not in explicit and key not in experiment_fields:
+            if key in ('attempts_per_graph', 'attempt_multiplier') and value is None:
+                continue
             setattr(temp, key, value)
     if output is None:
         temp.output = new_run_directory(base.resolve_path(args.runs_root), prefix='moo_rewards_run_')
@@ -81,6 +132,14 @@ def resolve(args):
     irrelevant = set(runner.SHAPING_DEFAULTS) - {'selection_diagnostic', 'graph_curriculum'}
     settings = {key: value for key, value in settings.items() if key not in irrelevant}
     settings['hypervolume_backend'] = explicit.get('hypervolume_backend', defaults.get('hypervolume_backend', 'pymoo'))
+    if len(rewards) < len(COMBINATIONS):
+        settings['rewards'] = rewards
+    if preset is not None and (saved is None or inkling or 'lora' in saved):
+        settings['lora'] = preset
+    if reference is not None:
+        if not inkling or settings['graph_curriculum'] is not None:
+            raise ValueError('--reference-run requires Inkling and the fixed graph suite from the Qwen experiment')
+        settings['reference_run'] = str(reference)
     if saved is not None and settings != saved:
         raise ValueError('MOO reward experiment settings are immutable; choose a new run directory')
     return root, settings, saved is not None
@@ -92,7 +151,8 @@ def configurations(output, c):
     trained = output / f'{model_slug(c["model"])}_trained' / 'moo_rewards'
     training, runs = [], []
     result_dirs = {'initial': str(output / f'{model_slug(c["model"])}_not_trained/moo_rewards/evaluation/initial')}
-    for condition in COMBINATIONS:
+    conditions = c.get('rewards', list(COMBINATIONS))
+    for condition in conditions:
         for _, template in templates:
             config = deepcopy(template)
             seed = config['seed']
@@ -100,6 +160,8 @@ def configurations(output, c):
             path = trained / 'configs' / f'{condition}_seed_{seed}.json'
             config.update(output=str(directory), moo_reward_condition=condition,
                           moo_rewards=options(condition, c['hypervolume_backend']))
+            if 'lora' in c:
+                config['lora'] = c['lora']
             if pools:
                 config.update(graph_curriculum=deepcopy(c['graph_curriculum']),
                               graph_curriculum_datasets=deepcopy(pools))
@@ -111,12 +173,15 @@ def configurations(output, c):
                 training_compute=str(directory / 'training_compute.json')))
             result_dirs[identifier] = str(trained / condition / 'evaluation' / f'seed-{seed}')
     evaluation.update(model=c['model'], phase='pilot', training_runs=runs, training_run_count=len(runs),
-        conditions=list(COMBINATIONS), condition_seeds=c['training_seeds'],
+        conditions=conditions, condition_seeds=c['training_seeds'],
         reward_experiment='moo_rewards',
         hypervolume_backend=c['hypervolume_backend'],
         modes=['independent_exploration'] + (['shared_transcript_selection'] if c['selection_diagnostic'] else []),
         output=str(output / 'comparisons' / model_slug(c['model']) / 'moo_rewards'),
         shared_suite=str(output / 'moo_rewards_suite'), model_output_dirs=result_dirs)
+    if 'reference_run' in c:
+        evaluation['reference_run'] = c['reference_run']
+        evaluation.pop('shared_suite')
     if pools:
         evaluation['excluded_datasets'] += [pool['dataset'] for pool in pools]
         evaluation['graph_curriculum'] = deepcopy(c['graph_curriculum'])
@@ -158,7 +223,7 @@ def launch(args, argv=None):
     if args.dry_run:
         print(json.dumps(dict(output=str(output),settings=c,graph_generation=graph,launch_summary=summary,
             training_configs=dict(training),evaluation_config=evaluation,
-            note='Eight additive rewards: two validity baselines and all nonempty hypervolume/IGD+ subsets; normalize=true, weight_by_valid=true.'),indent=2,default=str))
+            note='Selected additive rewards use normalize=true and weight_by_valid=true.'),indent=2,default=str))
         return
     output.mkdir(parents=True,exist_ok=True)
     trained=output/f'{model_slug(c["model"])}_trained'/'moo_rewards'
@@ -177,7 +242,10 @@ def launch(args, argv=None):
                         import moocore
                 base.dependencies(args.mode,args.no_plots,c)
             with timing.component('Shared training/validation graphs and weighted images'):
-                if c['graph_curriculum'] is None:
+                if 'reference_run' in c:
+                    from .reference import prepare_data
+                    prepare_data(Path(c['reference_run']), output, c, graph)
+                elif c['graph_curriculum'] is None:
                     base.make_data(output,c,graph)
                 else:
                     print('Graph curriculum enabled: graph shape/objective CLI flags are overridden by its JSON stages.',flush=True)
@@ -204,6 +272,10 @@ def launch(args, argv=None):
                 (trained/'experiment.json').write_text(json.dumps(dict(model=c['model'],conditions=evaluation['conditions'],
                     paired_training_seeds=c['training_seeds'],evaluation_config=str(eval_path),
                     training_configs=[p for p,_ in training],cache_and_temp_paths=environment),indent=2)+'\n')
+            if 'reference_run' in c:
+                from .. import eval_shaping
+                with timing.component('Import archived held-out graphs and transcripts'):
+                    eval_shaping.prepare(evaluation, Path(evaluation['output']))
             if args.mode in ('all','train'):
                 progress=Progress(f'{c["model"]} | MOO reward condition/seed training runs',len(training))
                 for path,config in training:

@@ -392,8 +392,11 @@ def dependencies(mode, no_plots, config=None):
     required = ['numpy', 'networkx', 'matplotlib', 'paretoset']
     if mode != 'prepare':
         required += ['torch', 'transformers', 'peft', 'accelerate']
-        if loading_contract(config or DEFAULTS)['backend'] == 'unsloth_nf4':
-            required += ['unsloth','bitsandbytes','fla','causal_conv1d']
+        contract = loading_contract(config or DEFAULTS)
+        if contract['backend'] == 'unsloth_nf4':
+            required += ['unsloth', 'bitsandbytes']
+            if contract.get('chat_template') != 'inkling':
+                required += ['fla', 'causal_conv1d']
         if mode in ('all', 'eval') and not no_plots:
             required.append('matplotlib')
     missing = [name for name in required if importlib.util.find_spec(name) is None]

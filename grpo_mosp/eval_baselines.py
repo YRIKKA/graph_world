@@ -243,20 +243,26 @@ def _prepare(config, output):
         weighting='Within domain: difficulty weights then uniform k, equal graph families; repetitions and relabelings averaged within family',
         primary_budget_multiplier=8,
         graph_images={str(image.relative_to(output)):file_hash(image) for image in sorted((output/'images').rglob('*.png'))},
-        protocol_sources={name: file_hash(Path(__file__).parent/name) for name in
-            ('eval_baselines.py', 'policy.py', 'environment.py', 'memory.py', 'dataset.py',
-             'generate_graph_world.py', 'oracle.py', 'scoring.py', 'graph_images.py', 'model_backends.py', 'model_defaults.py', 'history.py', 'reporting.py', 'model_options.py', 'pipeline_timing.py', '../generate_graph_world.py')})
+        protocol_sources=protocol_sources())
     write_json(output / 'suite_manifest.json', manifest)
     return manifest
 
 
-def suite_design_id(config):
-    # Model identity and training hyperparameters do not define the graph suite.
-    # Every property affecting graphs, repetitions or external transcripts does.
+def protocol_sources():
+    return {name: file_hash(HERE/name) for name in
+            ('eval_baselines.py', 'policy.py', 'environment.py', 'memory.py', 'dataset.py',
+             'generate_graph_world.py', 'oracle.py', 'scoring.py', 'graph_images.py', 'model_backends.py', 'model_defaults.py', 'history.py', 'reporting.py', 'model_options.py', 'pipeline_timing.py', '../generate_graph_world.py')}
+
+
+def suite_design(config):
     keys = ('phase','graphs','repetitions','relabelings','ks','budget_multipliers',
         'difficulty_path_cutoff','difficulty_weights','suite_seed','evaluation_seed',
         'max_candidates_per_domain','graph_generation')
-    return digest(dict(design={key:config.get(key) for key in keys},
+    return {key: config.get(key) for key in keys}
+
+
+def suite_design_id(config):
+    return digest(dict(design=suite_design(config),
         exclusions={path:file_hash(path) for path in excluded_paths(config)}))
 
 

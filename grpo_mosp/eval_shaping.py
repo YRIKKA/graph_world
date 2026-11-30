@@ -37,8 +37,10 @@ def validate_config(config):
     if not config['conditions']:raise ValueError('Invalid shaping conditions')
     if config.get('reward_experiment') == 'moo_rewards':
         from .experiment_moo_rewards.moo_rewards import COMBINATIONS
-        if config['conditions'] != list(COMBINATIONS):
-            raise ValueError('MOO experiment requires all eight canonical conditions')
+        if set(config['conditions'])-set(COMBINATIONS):
+            raise ValueError('MOO experiment requires canonical reward conditions')
+        if any(run['condition'] not in config['conditions'] for run in config['training_runs']):
+            raise ValueError('MOO training run belongs to an unselected reward condition')
     else:
         for condition in config['conditions']:signal_names(condition)
     if len(set(config['conditions']))!=len(config['conditions']):
@@ -75,13 +77,18 @@ def prepare(config,output):
     if (output/'suite_manifest.json').exists():
         print('Reusing fixed lightweight held-out suite',flush=True)
         return verify_suite(config,output,True)
-    result=full.prepare(config,output)
+    result = {}
     result['shaping_sources']={name:full.file_hash(Path(__file__).parent/name) for name in
         ('eval_shaping.py','shaping.py','rollout.py','train.py','graph_curriculum.py','graph_sampling.py')}
     if config.get('reward_experiment') == 'moo_rewards':
         result['shaping_sources'].update({name: full.file_hash(Path(__file__).parent/name)
             for name in ('experiment_moo_rewards/moo_rewards.py', 'rewards.py',
                          'experiment_moo_rewards/experiment_moo_rewards.py')})
+    if 'reference_run' in config:
+        from .experiment_moo_rewards.reference import import_suite
+        result.update(import_suite(config, output))
+    else:
+        result.update(full.prepare(config, output))
     full.write_json(output/'suite_manifest.json',result)
     return result
 

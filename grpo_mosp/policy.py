@@ -59,10 +59,18 @@ class ConstrainedPolicy:
             messages = compact_history(messages)
         # These are template inputs, never model.forward/generate arguments.
         # Keep identical settings for rollout collection and frozen evaluation.
-        kwargs = thinking_options(vars(self))
-        if self.enable_thinking is not None:
-            kwargs['enable_thinking'] = self.enable_thinking
-        tokens = self.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, **kwargs)
+        loading = getattr(self.model, '_mosp_loading', {})
+        if loading.get('chat_template') == 'inkling':
+            # A bare Inkling generation prompt only opens the model message.
+            # Continue a text block so the constrained decoder starts at JSON.
+            tokens = self.tokenizer.apply_chat_template(
+                [*messages, dict(role='assistant', content='')], tokenize=True,
+                continue_final_message=True, reasoning_effort=loading['reasoning_effort'])
+        else:
+            kwargs = thinking_options(vars(self))
+            if self.enable_thinking is not None:
+                kwargs['enable_thinking'] = self.enable_thinking
+            tokens = self.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, **kwargs)
         # Transformers 5 can return BatchEncoding by default; older/patched
         # tokenizers return a flat list. Always count/feed actual input token IDs.
         if isinstance(tokens,Mapping):
