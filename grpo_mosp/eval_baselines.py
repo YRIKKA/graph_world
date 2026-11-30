@@ -418,21 +418,23 @@ class EvaluationLimit(RuntimeError):
 def limited_policy(policy, config):
     """Enforce identical action/task token limits while preserving base constraints."""
     # Wrap sampling rather than truncating generated JSON or observed history.
-    from .policy import ConstrainedPolicy
+    from .policy import ConstrainedPolicy, ContextOverflow
     class Limited(ConstrainedPolicy):
         def __init__(self):
             super().__init__(policy.model, policy.tokenizer, policy.context_limit, policy.temperature, policy.enable_thinking, policy.history_format,
                              policy.reasoning_effort, policy.preserve_thinking,
                              token_sampler=policy.token_sampler)
+            self.reasoner = policy.reasoner
             self.generated = self.action_generated = 0
-        def sample(self, context, candidates):
+        def check_length(self, length):
             try:
-                decision = super().sample(context, candidates)
-            except RuntimeError as error:
-                if str(error).startswith('Context overflow:'):
-                    raise EvaluationLimit('context_limit') from error
-                raise
-            return decision
+                super().check_length(length)
+            except ContextOverflow as error:
+                raise EvaluationLimit('context_limit') from error
+        def reasoning_budget(self, context):
+            return min(super().reasoning_budget(context),
+                       config['max_task_tokens'] - self.generated,
+                       config['max_action_tokens'] - self.action_generated)
         def check_token_budget(self):
             if self.generated >= config['max_task_tokens'] or self.action_generated >= config['max_action_tokens']:
                 raise EvaluationLimit('token_limit')

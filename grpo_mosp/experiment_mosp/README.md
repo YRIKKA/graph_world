@@ -39,6 +39,24 @@ and `--outdegree N` or `--outdegree MIN MAX` to configure the base graph
 generator. Use `--n-objectives` to set the number of base edge cost types
 (default three). The objective-count shift adds one extra cost type.
 
+## Reasoning effort
+
+Pass one or more efforts with `--reasoning-effort none low medium high xhigh`.
+The default is `none`, which uses direct constrained JSON generation. Enabled
+efforts generate a bounded reasoning trace before each constrained action. All
+generated tokens count toward the default budgets of 1,024 tokens per action
+and 32,768 per task. The context limit defaults to 65,536 tokens. Thinking can
+use up to 512 tokens per action, with space reserved for the JSON output.
+Previous actions stay in the task history.
+
+When sweeping efforts, reports identify each condition as `model@effort`. The
+reference uses its `none` condition when available, then its first supported
+requested effort. Both built-in checkpoints accept all five values. Frozen
+Qwen's chat template aliases `high` to `xhigh`. Incompatible settings are
+listed in the run config and log. To declare supported levels for a custom
+checkpoint with a compatible chat template, add a `reasoning_efforts` list to
+its model descriptor.
+
 ## Additional checkpoints
 
 Supply a JSON file mapping aliases to model descriptors. Attach a compatible

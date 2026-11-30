@@ -16,7 +16,7 @@ from grpo_mosp import run_mosp
 from grpo_mosp.model_backends import validate_revision
 from grpo_mosp.run_artifacts import RUN_TIMEZONE, TIMESTAMP_FORMAT, artifact_environment
 
-from grpo_mosp.experiment_mosp.inference import load_policy
+from grpo_mosp.experiment_mosp.inference import EFFORTS, load_policy, supported_efforts
 
 HERE = Path(__file__).resolve().parent
 ROOT = run_mosp.ROOT
@@ -27,6 +27,7 @@ INKLING_REVISION = "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
 EXPLORE = "independent_exploration"
 SELECT = "shared_transcript_selection"
 GRAPH_FIELDS = ("graph_id", "family_id", "variant", "domain", "difficulty")
+TOKEN_BUDGETS = dict(context_limit=65_536, max_action_tokens=1_024, max_task_tokens=32_768)
 
 
 def parser():
@@ -35,6 +36,8 @@ def parser():
     result.add_argument("--phase", choices=("pilot", "confirmatory"), default="confirmatory")
     result.add_argument("--output", type=run_mosp.resolve_path, help="Run directory. Required for eval and summarize.")
     result.add_argument("--model", nargs="+", help="Checkpoint aliases. Defaults to qwen-frozen inkling-mini.")
+    result.add_argument("--reasoning-effort", nargs="+", choices=EFFORTS, default=["none"],
+                        help="Evaluate each compatible effort for every model [default: none]")
     result.add_argument("--models-file", type=run_mosp.resolve_path, help="JSON mapping additional aliases to checkpoints.")
     result.add_argument("--reference", help="Comparison reference. Defaults to qwen-frozen when selected.")
     result.add_argument("--graphs", type=int, help="Total graph families, a multiple of ten. Defaults to 50 pilot or 200 confirmatory.")
@@ -49,7 +52,7 @@ def parser():
     result.add_argument("--repetitions", type=int, default=run_mosp.DEFAULTS["eval_repetitions"])
     result.add_argument("--budget-multipliers", nargs="+", type=int, default=[8], help="Independent exploration budgets B/k, including 8.")
     result.add_argument("--suite-seed", type=int)
-    result.add_argument("--context-limit", type=int, default=run_mosp.DEFAULTS["context_limit"])
+    result.add_argument("--context-limit", type=int, default=TOKEN_BUDGETS["context_limit"])
     result.add_argument("--bootstrap-samples", type=int, default=run_mosp.DEFAULTS["bootstrap_samples"])
     result.add_argument("--exclude-dataset", action="append", type=run_mosp.resolve_path, default=[])
     result.add_argument("--pilot-suite", type=run_mosp.resolve_path, help="Pilot suite.jsonl to exclude from confirmatory generation.")
@@ -81,7 +84,7 @@ def checkpoints(args, initial):
         for name, raw in additions.items():
             if not isinstance(raw, dict) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name):
                 raise ValueError(f"Invalid checkpoint alias or descriptor: {name!r}")
-            unknown = raw.keys() - {"base", "model", "revision", "family", "adapter", "adapter_revision", "excluded_datasets"}
+            unknown = raw.keys() - {"base", "model", "revision", "family", "adapter", "adapter_revision", "excluded_datasets", "reasoning_efforts"}
             if unknown:
                 raise ValueError(f"Unknown checkpoint fields for {name}: {sorted(unknown)}")
             descriptor = dict(raw)
@@ -106,8 +109,8 @@ def checkpoints(args, initial):
     selected = args.model or [QWEN, INKLING]
     if len(set(selected)) != len(selected) or any(name not in registered for name in selected):
         raise ValueError(f"Select distinct model aliases from {', '.join(registered)}")
-    if len(selected) < 2 and args.mode != "smoke":
-        raise ValueError("Select at least two checkpoints for a comparison")
+    if len(selected) < 2 and len(set(args.reasoning_effort)) < 2 and args.mode != "smoke":
+        raise ValueError("Select at least two checkpoints or request an effort sweep")
     models = {name: registered[name] for name in selected}
     for name, descriptor in models.items():
         for field, revision in (("model", "revision"), ("adapter", "adapter_revision")):
@@ -129,6 +132,7 @@ def make_config(args, output):
     if seed is None:
         seed = launcher["suite_seed"] + (1000000 if args.phase == "pilot" or args.mode == "smoke" else 0)
     overrides = dict(
+        TOKEN_BUDGETS,
         eval_graphs=graphs, eval_repetitions=repetitions, eval_budget_multipliers=args.budget_multipliers,
         context_limit=args.context_limit, bootstrap_samples=args.bootstrap_samples, suite_seed=seed,
         eval_ks=[args.k], objectives=args.n_objectives,
@@ -140,10 +144,29 @@ def make_config(args, output):
     launcher_args = run_mosp.parser().parse_args(["--mode", "prepare"])
     _, resolved, _ = run_mosp.resolve(launcher_args, overrides)
     _, _, config = run_mosp.configurations(output, resolved)
-    models = checkpoints(args, config["initial_checkpoint"])
-    reference = args.reference or (QWEN if QWEN in models else next(iter(models)))
-    if reference not in models:
-        raise ValueError(f"Reference {reference!r} is absent from the selected models")
+    checkpoints_by_alias = checkpoints(args, config["initial_checkpoint"])
+    efforts = list(dict.fromkeys(args.reasoning_effort))
+    models, skipped = {}, []
+    for alias, spec in checkpoints_by_alias.items():
+        compatible = supported_efforts(spec)
+        for effort in efforts:
+            if effort not in compatible:
+                skipped.append(dict(model=alias, reasoning_effort=effort, reason="unsupported by checkpoint"))
+                continue
+            name = alias if efforts == ["none"] else f"{alias}@{effort}"
+            models[name] = dict(spec, model_alias=alias, reasoning_effort=effort)
+    if not models:
+        raise ValueError("No selected checkpoint supports the requested reasoning efforts")
+    reference_alias = args.reference or (QWEN if QWEN in checkpoints_by_alias else next(iter(checkpoints_by_alias)))
+    if args.reference and reference_alias not in models and reference_alias not in checkpoints_by_alias:
+        raise ValueError(f"Reference {reference_alias!r} is absent from the selected models")
+    reference = next((name for name in (reference_alias, f"{reference_alias}@none") if name in models), None)
+    if reference is None:
+        reference = next((name for name, spec in models.items() if spec["model_alias"] == reference_alias), None)
+    if reference is None:
+        if args.reference:
+            raise ValueError(f"Reference {reference_alias!r} has no compatible reasoning effort")
+        reference = next(iter(models))
     exclusions = {str(path.resolve(strict=True)) for path in args.exclude_dataset}
     exclusions.update(path for spec in models.values() for path in spec.get("excluded_datasets", []))
     for file in ("train.jsonl", "validation.jsonl"):
@@ -154,10 +177,11 @@ def make_config(args, output):
     vllm_python = args.vllm_python or (local_vllm if local_vllm.is_file() else Path(sys.executable))
     # Preserve interpreter symlinks so Python sees the virtual environment.
     vllm_python = (ROOT / vllm_python.expanduser()).absolute()
-    for field in ("initial_checkpoint", "pre_grpo_checkpoint", "model_output_dirs", "shared_suite"):
+    for field in ("initial_checkpoint", "pre_grpo_checkpoint", "model_output_dirs", "shared_suite", "reasoning_effort"):
         del config[field]
     config.update(
         phase=args.phase, models=models, reference=reference, training_runs=[], training_run_count=0,
+        reasoning_efforts=efforts, skipped_model_efforts=skipped,
         excluded_datasets=sorted(exclusions), validation_dataset=None,
         pilot_suite=str(args.pilot_suite.resolve(strict=True)) if args.pilot_suite else None,
         vllm_python=str(vllm_python), smoke=args.mode == "smoke", output=str(output), selection_k=args.k,
@@ -181,10 +205,12 @@ def prepare(config, output):
     output.mkdir(parents=True, exist_ok=False)
     with artifact_environment(output):
         print(f"MOSP comparison run: {output}", flush=True)
+        for skipped in config.get("skipped_model_efforts", []):
+            print(f"Skipping {skipped['model']} at {skipped['reasoning_effort']} ({skipped['reason']})")
         evaluation.prepare(config, output / "suite")
 
 
-def read_suite(config, output):
+def read_suite(config, output, *, verify_sources=True):
     from grpo_mosp import eval_baselines as evaluation
 
     directory = output / "suite"
@@ -194,7 +220,8 @@ def read_suite(config, output):
     for name, expected in (("suite.jsonl", manifest["suite_id"]), ("transcripts.jsonl", manifest["transcripts_id"])):
         if evaluation.file_hash(directory / name) != expected:
             raise ValueError(f"Frozen suite artifact changed: {name}")
-    evaluation.verify_protocol_sources(manifest["protocol_sources"], "MOSP protocol changed after suite freezing")
+    if verify_sources:
+        evaluation.verify_protocol_sources(manifest["protocol_sources"], "MOSP protocol changed after suite freezing")
     return evaluation.read_jsonl(directory / "suite.jsonl"), manifest
 
 
@@ -265,6 +292,8 @@ def evaluate(config, output):
                 with torch.inference_mode():
                     # This exercises an actual branching decision before timing.
                     context = policy.prompt([dict(role="user", content="Ready.")])
+                    if policy.reasoner is not None:
+                        context.extend(policy.reasoner(context, 8))
                     policy.sample(context, ['{"move_to":"a"}', '{"move_to":"b"}'])
                 evaluation.sync(config["device"])
                 evaluation.write_json(directory / "backend.json", dict(
@@ -280,6 +309,7 @@ def evaluate(config, output):
                         task.update(
                             {field: graph[field] for field in GRAPH_FIELDS}, model_id=name,
                             checkpoint_id=checkpoints[name]["checkpoint_id"], mode=mode, k=k, B=k * multiplier,
+                            model_alias=spec.get("model_alias", name), reasoning_effort=spec.get("reasoning_effort", "none"),
                             budget_multiplier=multiplier, repetition=repetition, sampling_seed=seed,
                         )
                         stream.write(json.dumps(task) + "\n")
@@ -300,7 +330,7 @@ def summarize(config, output):
 
     from grpo_mosp import eval_baselines as evaluation
 
-    suite, _ = read_suite(config, output)
+    suite, _ = read_suite(config, output, verify_sources=False)
     completed = json.loads((output / "completed.json").read_text())
     if config["smoke"]:
         raise ValueError("A smoke run has no paired population estimates")

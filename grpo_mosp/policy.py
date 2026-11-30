@@ -34,6 +34,7 @@ class ConstrainedPolicy:
             raise ValueError('temperature must be positive')
         self.model, self.tokenizer = model, tokenizer
         self.token_sampler = token_sampler
+        self.reasoner = None
         self.context_limit, self.temperature = context_limit, temperature
         self.enable_thinking = enable_thinking
         options = thinking_options(dict(reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking))
@@ -84,6 +85,9 @@ class ConstrainedPolicy:
 
     def record_token(self):
         """Evaluation accounting hook, called once per generated assistant token."""
+
+    def reasoning_budget(self, context):
+        return self.context_limit - len(context)
 
     def sample(self, context, candidates):
         sequences = sorted({tuple(self.tokenizer.encode(s, add_special_tokens=False)) for s in candidates})
@@ -141,23 +145,35 @@ class ConstrainedPolicy:
 
     def action(self, messages, env):
         # Retain completed chunks if a later final-submission slot hits a limit.
-        self.pending_decisions = []
+        decisions = self.pending_decisions = []
         context = self.prompt(messages)
         if env.phase == 'traversal':
-            d = self.sample(context, [json.dumps(a,separators=(',',':')) for a in env.choices()])
-            self.pending_decisions.append(d)
-            return self.tokenizer.decode(d.tokens, skip_special_tokens=False), self.pending_decisions
-        # Factor the submission grammar by slot. This represents every ordered
-        # k-slot combination without constructing (archive_size+1)**k strings.
-        decisions, output = self.pending_decisions, []
-        options = [[], *[list(p) for p in sorted(env.archive)]]
-        for slot in range(env.k):
-            prefix = '{"paths":[' if slot==0 else ','
-            suffix = ']}' if slot==env.k-1 else ''
-            candidates = [prefix+json.dumps(path,separators=(',',':'))+suffix for path in options]
-            d = self.sample(context+output, candidates)
-            output.extend(d.tokens)
-            decisions.append(d)
+            groups = [[json.dumps(action, separators=(',', ':')) for action in env.choices()]]
+        else:
+            # Factor the submission grammar by slot rather than enumerating
+            # every combination of archived paths.
+            options = [[], *[list(path) for path in sorted(env.archive)]]
+            groups = []
+            for slot in range(env.k):
+                prefix = '{"paths":[' if slot == 0 else ','
+                suffix = ']}' if slot == env.k - 1 else ''
+                groups.append([prefix + json.dumps(path, separators=(',', ':')) + suffix for path in options])
+        if self.reasoner is not None:
+            # Keep room for the full legal action, including every submission slot.
+            reserve = sum(max(len(self.tokenizer.encode(candidate, add_special_tokens=False))
+                              for candidate in group) for group in groups)
+            self.check_length(len(context) + reserve)
+            remaining = self.reasoning_budget(context)
+            tokens = self.reasoner(context, min(remaining // 2, remaining - reserve))
+            for _ in tokens:
+                self.check_token_budget()
+                self.record_token()
+            context.extend(tokens)
+        output = []
+        for candidates in groups:
+            decision = self.sample(context + output, candidates)
+            output.extend(decision.tokens)
+            decisions.append(decision)
         return self.tokenizer.decode(output, skip_special_tokens=False), decisions
 
 
