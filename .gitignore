@@ -3,4 +3,5 @@
 *_results
 *runs
 *.png
+!/grpo_mosp/reports/assets/moo_20261130190546/*.png
 /models/
