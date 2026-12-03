@@ -1,6 +1,7 @@
 """Post-hoc scores preserve saved ground truth and rank ties without agent-order bias."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 
 import networkx as nx
@@ -8,6 +9,66 @@ import numpy as np
 import pytest
 
 from . import combined_metrics_post_hoc_eval as analysis
+
+
+def test_post_hoc_selects_completed_run_and_keeps_outputs_inside_it(tmp_path, monkeypatch):
+    runs = tmp_path/'runs'
+    completed = runs/'20261113140000'
+    marker = completed/'comparisons/model/moo_rewards/completed.json'
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    (runs/'20261113150000').mkdir()
+    monkeypatch.setattr(analysis, 'RUNS_ROOT', runs)
+    monkeypatch.setattr(analysis, 'load_evaluation', lambda run, **kwargs: run)
+
+    def score(run, output, evaluation, **kwargs):
+        assert run == evaluation == completed
+        assert Path(os.environ['MPLCONFIGDIR']) == completed/'cache/matplotlib'
+        return output
+
+    monkeypatch.setattr(analysis, 'run_analysis', score)
+    assert analysis.main() == completed/'combined_metrics_post_hoc_eval'
+    assert analysis.main(completed, 'custom') == completed/'custom'
+    with pytest.raises(ValueError, match='inside the selected run'):
+        analysis.main(completed, tmp_path/'outside')
+    assert not (tmp_path/'outside').exists()
+
+
+def test_matched_post_hoc_uses_only_paired_reward_seeds(tmp_path):
+    def saved_run(path, extra=False):
+        directory = path/'comparisons/model/moo_rewards'
+        directory.mkdir(parents=True)
+        arms = [dict(id='hv-101', condition='valid+hypervolume__weighted', seed=101)]
+        if extra:
+            arms.append(dict(id='valid-202', condition='valid', seed=202))
+        agents = ['initial', *(arm['id'] for arm in arms)]
+        config = dict(initial_checkpoint={'model': path.name}, training_runs=arms, ks=[2],
+                      repetitions=1, modes=['independent_exploration'])
+        (directory/'suite.jsonl').write_text(json.dumps(synthetic_suite()['graph'])+'\n')
+        (directory/'transcripts.jsonl').write_text('{}\n')
+        (directory/'tasks.jsonl').write_text(''.join(json.dumps(dict(
+            task([['s', 'a', 't'], ['s', 'b', 't']], agent=agent), sampling_seed=17))+'\n' for agent in agents))
+        config_id = analysis.hashlib.sha256(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        suite_id = analysis.file_hash(directory/'suite.jsonl')
+        analysis.write_json(directory/'suite_manifest.json', dict(config=config, config_id=config_id,
+            suite_id=suite_id, transcripts_id=analysis.file_hash(directory/'transcripts.jsonl'), excluded_files={}))
+        analysis.write_json(directory/'completed.json', dict(task_count=len(agents),
+            tasks_sha256=analysis.file_hash(directory/'tasks.jsonl')))
+        analysis.write_json(directory/'evaluation_manifest.json', dict(config_id=config_id, suite_id=suite_id,
+            checkpoints={agent: dict(checkpoint_id='checkpoint-'+agent) for agent in agents},
+            training={arm['id']: dict(training_config={'steps': 40}) for arm in arms}))
+
+    current, reference = tmp_path/'inkling', tmp_path/'qwen'
+    saved_run(current)
+    saved_run(reference, extra=True)
+    output = analysis.main(current, compare_run=reference, no_plots=True)
+    manifest = json.loads((output/'manifest.json').read_text())
+    assert manifest['tasks'] == 4
+    assert set(manifest['agents']) == {'current/initial', 'current/hv-101', 'reference/initial', 'reference/hv-101'}
+    assert manifest['reference_run'] == str(reference)
+    assert (output/'paired_comparison.csv').is_file() and not (output/'plots').exists()
+    with pytest.raises(ValueError, match='Reference lacks matching'):
+        analysis.main(reference, compare_run=current, no_plots=True)
 
 
 def synthetic_suite():

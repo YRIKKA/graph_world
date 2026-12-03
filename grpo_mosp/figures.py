@@ -11,7 +11,7 @@ import json
 import math
 from pathlib import Path
 
-from .run_artifacts import model_slug, RUN_PREFIXES
+from .run_artifacts import model_slug, run_timestamp
 
 METRICS=[('reward','Mean reward'),('correct_pareto_fraction','Correct Pareto fraction S'),
          ('complete_success','Complete success'),('valid_path_fraction','Valid path fraction'),
@@ -27,7 +27,8 @@ def figure_root(config, location):
     """Find the shared run directory through either training or eval subdirs."""
     path=Path(location).expanduser().resolve()
     for parent in (path,*path.parents):
-        if parent.name.startswith(RUN_PREFIXES) and parent.parent.name=='full_runs':
+        timestamp = run_timestamp(parent)
+        if timestamp is not None and timestamp.isdigit() and len(timestamp) in (14, 20):
             return parent/'figures'
     # Standalone/test callers outside the launcher still get a local figures dir.
     return path/'figures'
@@ -285,12 +286,12 @@ def export_run(run):
 
 
 def main():
-    from .run_artifacts import console_log,validate_run_directory
+    from .run_artifacts import artifact_environment, console_log, validate_run_directory
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run',type=Path,required=True,help='Existing full_runs/run_<timestamp> directory')
+    parser.add_argument('--run',type=Path,required=True,help='Existing timestamped run directory')
     args=parser.parse_args()
     root=validate_run_directory(args.run)
-    with console_log(root/'figures/export.log'):
+    with artifact_environment(root, capture_console=False), console_log(root/'figures/export.log'):
         files=export_run(root)
         print(f'Exported {len(files)} PNG/SVG files under {root/"figures"}',flush=True)
 

@@ -9,7 +9,7 @@ protocol.
 | --- | --- | --- |
 | MOSP training and paired evaluation | [run_mosp.sh](run_mosp.sh) | [Launcher and run artifacts](docs/RUN_MOSP.md) |
 | Discovery-reward shaping | [experiment_shaping.sh](experiment_shaping/experiment_shaping.sh) | [Shaping](experiment_shaping/SHAPING.md) |
-| MOO terminal rewards | [experiment_moo_rewards.sh](experiment_moo_rewards/experiment_moo_rewards.sh) | [Post-hoc scoring script](experiment_moo_rewards/combined_metrics_post_hoc_eval.py) |
+| MOO terminal rewards | [experiment_moo_rewards.sh](experiment_moo_rewards/experiment_moo_rewards.sh) | [MOO runs and post-hoc scoring](experiment_moo_rewards/README.md) |
 | Before/after baseline comparison | [eval_baselines.py](eval_baselines.py) | [Protocol and presets](experiment_eval_baselines/EVAL_BASELINES.md) |
 | Downstream benchmarks | [evaluate_osworld.py](experiment_downstream_tasks/evaluate_osworld.py), [evaluate_automationbench.py](experiment_downstream_tasks/evaluate_automationbench.py) | [OSWorld](experiment_downstream_tasks/osworld/README.md), [AutomationBench](experiment_downstream_tasks/automationbench/README.md) |
 

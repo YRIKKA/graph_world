@@ -1,5 +1,5 @@
 """Timestamped run identities and run-local caches/logs for run_mosp.sh."""
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime
 import os
 from pathlib import Path
@@ -22,10 +22,11 @@ def model_slug(model):
 
 def new_run_directory(root, model=None, now=None, *, prefix='run_'):
     root = Path(root).expanduser().resolve()
-    if root.name != 'full_runs':
-        raise ValueError('--runs-root must name a directory called full_runs')
-    if prefix not in RUN_PREFIXES:
+    if prefix not in ('', *RUN_PREFIXES):
         raise ValueError(f'Unsupported run prefix: {prefix}')
+    parent = 'full_runs' if prefix else 'runs'
+    if root.name != parent:
+        raise ValueError(f'--runs-root must name a directory called {parent}')
     now = now or datetime.now(ZoneInfo(RUN_TIMEZONE))
     timestamp = now.astimezone(ZoneInfo(RUN_TIMEZONE)).strftime(TIMESTAMP_FORMAT)
     path = root / f'{prefix}{timestamp}'
@@ -34,15 +35,24 @@ def new_run_directory(root, model=None, now=None, *, prefix='run_'):
     return path
 
 
+def run_timestamp(path):
+    if path.parent.name == 'runs':
+        return path.name
+    if path.parent.name == 'full_runs':
+        for prefix in RUN_PREFIXES:
+            if path.name.startswith(prefix):
+                return path.name[len(prefix):]
+    return None
+
+
 def validate_run_directory(path, model=None):
     path = Path(path).expanduser().resolve()
-    prefix = next((value for value in RUN_PREFIXES if path.name.startswith(value)), None)
-    if path.parent.name != 'full_runs' or prefix is None:
-        raise ValueError('Run outputs must be full_runs/run_YearMonthDayTime or full_runs/moo_rewards_run_YearMonthDayTime; use --runs-root to choose its parent location')
-    timestamp = path.name[len(prefix):]
+    timestamp = run_timestamp(path)
+    if timestamp is None:
+        raise ValueError('Run outputs must be runs/YYYYMMDDHHMMSS or use the legacy full_runs layout; use --runs-root to choose its parent location')
     # Existing microsecond-named runs remain usable for evaluation/reuse. New
     # directories, including explicit --output paths, use whole seconds only.
-    legacy = len(timestamp)==20 and path.is_dir()
+    legacy = path.parent.name == 'full_runs' and len(timestamp) == 20 and path.is_dir()
     if (len(timestamp)!=14 and not legacy) or not timestamp.isdigit():
         raise ValueError('Run timestamp must be YYYYMMDDHHMMSS')
     datetime.strptime(timestamp, TIMESTAMP_FORMAT+'%f' if legacy else TIMESTAMP_FORMAT)
@@ -93,7 +103,7 @@ def console_log(path, extra_paths=()):
 
 
 @contextmanager
-def artifact_environment(output, log_directory=None):
+def artifact_environment(output, log_directory=None, *, capture_console=True):
     """Redirect model downloads, plotting/compilation caches and temporary files.
 
     Set this BEFORE importing Torch/Transformers/Matplotlib. Child processes
@@ -125,9 +135,9 @@ def artifact_environment(output, log_directory=None):
     os.environ.update(values)
     tempfile.tempdir = None
     logs = Path(log_directory) if log_directory is not None else output/'logs'
-    logs.mkdir(parents=True, exist_ok=True)
+    capture = console_log(output/'log.txt', extra_paths=[logs/'launcher.log']) if capture_console else nullcontext()
     try:
-        with console_log(output/'log.txt',extra_paths=[logs/'launcher.log']):
+        with capture:
             yield values
     finally:
         tempfile.tempdir = old_tempdir

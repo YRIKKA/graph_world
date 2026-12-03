@@ -36,3 +36,18 @@ grpo_mosp/experiment_moo_rewards/experiment_moo_rewards.sh \
 Replace `--lora qwen` with `--lora unsloth` for the documented Unsloth preset. Drop `--dry-run` to train and evaluate. Use `--mode prepare` to verify the copied inputs and write configs before downloading model weights. For an existing Inkling run, use `--output` with its run directory and the same Python interpreter.
 
 Add `--rewards valid 'valid+hypervolume__weighted'` to run just those two conditions. Use `--help` to list all eight names. The evaluator includes the frozen model and reports changes against the corresponding validity baseline when that baseline is selected. The selection is saved with the run. Use a fresh run directory to change it.
+
+## Run artifacts
+
+New runs write to `grpo_mosp/experiment_moo_rewards/runs/YYYYMMDDHHMMSS/`. Each timestamped directory contains the graphs, configuration files, checkpoints, evaluation results, figures, logs, caches, and temporary files. Use `--runs-root` to choose another parent named `runs`, or `--output` to select a specific timestamped run for later stages. Archived runs in `full_runs/` can still supply `--reference-run` and can be selected explicitly for post-hoc scoring.
+
+The launcher scores saved predictions automatically after evaluation in `--mode all` and `--mode eval`. `--no-plots` still writes the post-hoc scores and tables. From `graph_world/`, rescore a completed run with:
+
+```bash
+python -m grpo_mosp.experiment_moo_rewards.combined_metrics_post_hoc_eval \
+  --run grpo_mosp/experiment_moo_rewards/runs/YYYYMMDDHHMMSS
+```
+
+Post-hoc scoring writes to `combined_metrics_post_hoc_eval/` inside the selected run. Without `--run`, it selects the newest completed run in the default `runs/` directory, falling back to the archived Qwen run. A custom `--output` must also be inside the selected run. Relative paths are resolved from that run directory.
+
+Add `--compare-run <completed-reference-run>` to compare the frozen bases and matching reward conditions and seeds on the same held-out suite. The scorer checks that the graph inputs, evaluation settings, and training controls match. It uses shared normalization for the selected checkpoints and writes `paired_comparison.md` and `paired_comparison.csv` to a separate `combined_metrics_post_hoc_eval_vs_<reference-run>/` directory.

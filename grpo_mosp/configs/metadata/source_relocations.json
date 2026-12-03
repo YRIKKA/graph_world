@@ -30,6 +30,14 @@
       "a990dad50790ae1a1dd428233883303540733608f0adc7dd004e932b744c3c30"
     ]
   },
+  "experiment_moo_rewards/experiment_moo_rewards.py": {
+    "path": "experiment_moo_rewards/experiment_moo_rewards.py",
+    "new_sha256": "c13f91f57e025e7bf5afda62129537459d4ef723262b366c635cbb66bb0b23d8",
+    "previous_sha256": [
+      "f364af782561e50bd3a4d2606861385b0c376e3e99d1f33fa333117412eebe36",
+      "26396efe18fae054e9fcb74ec69c6336f47083cf18845580720f45103c569ae2"
+    ]
+  },
   "eval_baselines.py": {
     "path": "eval_baselines.py",
     "previous_sha256": [

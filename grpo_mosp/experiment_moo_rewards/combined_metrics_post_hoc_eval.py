@@ -17,9 +17,6 @@ from pathlib import Path
 import sys
 from zoneinfo import ZoneInfo
 
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 from pymoo.indicators.hv import HV
@@ -27,18 +24,22 @@ from pymoo.indicators.igd_plus import IGDPlus
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from grpo_mosp.experiment_moo_rewards import RUNS_ROOT
     from grpo_mosp.experiment_moo_rewards.moo_rewards import COMBINATIONS, functions_for
+    from grpo_mosp.figures import pyplot
     from grpo_mosp.rewards import Reward
     from grpo_mosp.reporting import table
-    from grpo_mosp.run_artifacts import console_log
+    from grpo_mosp.run_artifacts import artifact_environment, console_log, model_slug
 else:
+    from . import RUNS_ROOT
     from .moo_rewards import COMBINATIONS, functions_for
+    from ..figures import pyplot
     from ..rewards import Reward
     from ..reporting import table
-    from ..run_artifacts import console_log
+    from ..run_artifacts import artifact_environment, console_log, model_slug
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_RUN = HERE.parent/'full_runs/moo_rewards_run_20261113140643'
+LEGACY_RUN = HERE.parent/'full_runs/moo_rewards_run_20261113140643'
 DOMAINS = ('in_distribution', 'size', 'density', 'costs', 'objectives')
 METRICS = (
     ('validity_fraction', 'Validity fraction'),
@@ -83,11 +84,13 @@ def setting_key(task):
     return (task['graph_id'], task['k'], task['B'], task['repetition'], task['mode'])
 
 
-def load_evaluation(run):
+def load_evaluation(run, model=None):
     # Locate local artifacts instead of relying on historical absolute filenames.
     candidates = sorted((run/'comparisons').glob('*/moo_rewards/completed.json'))
+    if model is not None:
+        candidates = [path for path in candidates if path.parent.parent.name == model_slug(model)]
     if len(candidates) != 1:
-        raise ValueError('Expected exactly one completed MOO comparison under this run')
+        raise ValueError('Expected exactly one completed MOO comparison under this run; select --model if needed')
     directory = candidates[0].parent
     manifest = json.loads((directory/'suite_manifest.json').read_text())
     completed = json.loads(candidates[0].read_text())
@@ -128,6 +131,84 @@ def load_evaluation(run):
     condition = {'initial': 'frozen'}
     condition.update({row['id']: row['condition'] for row in config['training_runs']})
     return config, agents, condition, graphs, tasks, sources, hashes
+
+
+def pair_evaluations(current, reference, run, compare_run):
+    configs, agents, labels, graphs, tasks, sources, hashes = zip(current, reference)
+    controls = ('ks', 'budget_multipliers', 'repetitions', 'relabelings', 'modes', 'evaluation_seed',
+                'difficulty_weights', 'history_format', 'temperature', 'reasoning_effort',
+                'preserve_thinking', 'context_limit', 'max_action_tokens', 'max_task_tokens')
+    changed = [name for name in controls if configs[0].get(name) != configs[1].get(name)]
+    if changed or hashes[0]['suite.jsonl'] != hashes[1]['suite.jsonl']:
+        raise ValueError(f'Paired evaluations require the same suite and evaluation controls: {changed}')
+
+    manifests = [json.loads(files['suite_manifest.json'].read_text()) for files in sources]
+    transcript_ids = []
+    for files, digests, manifest in zip(sources, hashes, manifests):
+        transcript = files['suite.jsonl'].with_name('transcripts.jsonl')
+        transcript_id = file_hash(transcript)
+        if transcript_id != manifest['transcripts_id']:
+            raise ValueError('Saved selection transcripts failed their original checksum')
+        files['transcripts.jsonl'], digests['transcripts.jsonl'] = transcript, transcript_id
+        transcript_ids.append(transcript_id)
+    if transcript_ids[0] != transcript_ids[1]:
+        raise ValueError('Paired evaluations require identical shared selection transcripts')
+    splits = [sorted((Path(path).name, digest) for path, digest in manifest['excluded_files'].items())
+              for manifest in manifests]
+    if splits[0] != splits[1]:
+        raise ValueError('Paired evaluations require matching training and validation datasets')
+
+    def arm_ids(config):
+        return {('frozen', None): 'initial', **{(arm['condition'], arm['seed']): arm['id']
+                                             for arm in config['training_runs']}}
+
+    arm_maps = [arm_ids(config) for config in configs]
+    if len(arm_maps[0]) != len(agents[0]) or len(arm_maps[1]) != len(agents[1]):
+        raise ValueError('Multiple checkpoints have the same reward condition and seed')
+    missing = arm_maps[0].keys() - arm_maps[1].keys()
+    if missing:
+        raise ValueError(f'Reference lacks matching reward conditions and seeds: {sorted(missing)}')
+    eval_manifests = [json.loads(files['evaluation_manifest.json'].read_text()) for files in sources]
+    training_fields = ('curriculum', 'traversal_budget', 'attempt_multiplier', 'steps', 'group_size',
+        'epochs_per_group', 'learning_rate', 'beta', 'clip', 'max_grad_norm', 'lora_rank', 'lora_alpha',
+        'lora_last_layers', 'lora_mlp', 'objective', 'pareto_solver', 'shuffle_graphs', 'balance_graphs',
+        'adaptive_graph_sampling', 'early_stopping', 'graph_curriculum', 'moo_rewards')
+    models = [model_slug(config['initial_checkpoint']['model']) for config in configs]
+    if models[0] == models[1]:
+        models = [f'{name} ({path.name})' for name, path in zip(models, (run, compare_run))]
+    names = ('current', 'reference')
+    by_agent = [defaultdict(dict), defaultdict(dict)]
+    for index, items in zip(by_agent, tasks):
+        for task in items:
+            index[task['model_id']][setting_key(task)] = task
+    paired_agents, paired_labels, paired_tasks, checkpoints, pairs = [], {}, [], {}, []
+    for arm in arm_maps[0]:
+        original = [arm_map[arm] for arm_map in arm_maps]
+        if arm[1] is not None:
+            training = [manifest['training'][agent]['training_config']
+                        for manifest, agent in zip(eval_manifests, original)]
+            changed = [key for key in training_fields if training[0].get(key) != training[1].get(key)]
+            if changed:
+                raise ValueError(f'Matched arm {arm} differs in training controls: {changed}')
+        cells = [index[agent] for index, agent in zip(by_agent, original)]
+        if cells[0].keys() != cells[1].keys() or any(
+            cells[0][key]['sampling_seed'] != cells[1][key]['sampling_seed'] for key in cells[0]
+        ):
+            raise ValueError(f'Matched arm {arm} differs in evaluation tasks or sampling seeds')
+        pair = dict(condition=arm[0], seed=arm[1])
+        for name, agent, model, label_map, manifest, cell in zip(names, original, models, labels, eval_manifests, cells):
+            identifier = f'{name}/{agent}'
+            pair[name] = identifier
+            paired_agents.append(identifier)
+            paired_labels[identifier] = f'{model} · {label_map[agent]}'
+            paired_tasks.extend(dict(task, model_id=identifier) for task in cell.values())
+            checkpoints[identifier] = manifest['checkpoints'][agent]
+        pairs.append(pair)
+    merged_sources = {f'{name}/{key}': path for name, files in zip(names, sources) for key, path in files.items()}
+    merged_hashes = {f'{name}/{key}': h for name, digests in zip(names, hashes) for key, h in digests.items()}
+    comparison = dict(reference_run=str(compare_run), models=dict(zip(names, models)), pairs=pairs,
+                      checkpoints=checkpoints)
+    return (configs[0], paired_agents, paired_labels, graphs[0], paired_tasks, merged_sources, merged_hashes), comparison
 
 
 def path_cost(graph, names, path):
@@ -331,7 +412,9 @@ def compute_reward_correlations(rows, modes):
     return results, strata
 
 
-def report_reward_correlations(correlations, modes, output):
+def report_reward_correlations(correlations, modes, output, *, plots=True):
+    if plots:
+        plt = pyplot()
     print('\nReward/metric correlations: Pearson r; all models including frozen are pooled.')
     print('Each reward function is evaluated on every saved output, regardless of its training condition.')
     print('Pooled tasks: one observation per model/graph/mode/k/repetition.')
@@ -362,7 +445,7 @@ def report_reward_correlations(correlations, modes, output):
                       f"{indexed[name, metric]['pearson_r']:+.5f}"
                       for metric in ('igd_plus_score', 'hypervolume_ratio', 'min_jaccard_distance',
                                      'validity_fraction', 'pareto_membership_fraction', 'combined_score')]] for name in CORRELATION_REWARDS])
-            if scope[1] != 'overall':
+            if not plots or scope[1] != 'overall':
                 continue
             fig, axes = plt.subplots(3, 2, figsize=(17, 17))
             labels = [agent_label(name) for name in CORRELATION_REWARDS]
@@ -496,6 +579,7 @@ def rank_evaluation_strata(summary, agents, condition, modes):
 
 
 def plot_stratum_ranks(fractions, agents, condition, modes, output):
+    plt = pyplot()
     for mode in ('all_modes', *modes):
         fig, axes = plt.subplots(3, 2, figsize=(17, 16))
         y = np.arange(len(agents))
@@ -529,10 +613,11 @@ def save_figure(fig, destination):
     fig.tight_layout()
     for suffix in ('png', 'svg'):
         fig.savefig(destination.with_suffix('.'+suffix), dpi=150, bbox_inches='tight')
-    plt.close(fig)
+    pyplot().close(fig)
 
 
 def plot_comparisons(summary, fractions, agents, condition, modes, output):
+    plt = pyplot()
     labels = [agent_label(condition[agent]) for agent in agents]
     colors = ['#777777'] + ['#2878b5']*(len(agents)-1)
     plot_scopes = [('all_modes', 'overall', 'all')]
@@ -627,13 +712,70 @@ def summarize_settings(rows, agents):
     return summary
 
 
-def main(run=DEFAULT_RUN, output=None):
+def default_run():
+    for run in sorted(RUNS_ROOT.glob('[0-9]' * 14), reverse=True):
+        if any(run.glob('comparisons/*/moo_rewards/completed.json')):
+            return run
+    return LEGACY_RUN
+
+
+def write_paired_comparison(output, summary, comparison):
+    indexed = {(row['mode'], row['domain'], row['difficulty'], row['agent_id']): row for row in summary}
+    scopes = list(dict.fromkeys(key[:3] for key in indexed))
+    records = []
+    lines = ['# Matched MOO reward comparison', '',
+             f"Current model: {comparison['models']['current']}", '',
+             f"Reference model: {comparison['models']['reference']}", '',
+             'Deltas are current minus reference. Both models share the graph inputs and the post-hoc normalization.', '',
+             '| Mode | Domain | Reward condition | Seed | Current S | Reference S | S delta (pp) | Current combined / 4 | Reference combined / 4 | Combined delta |',
+             '|---|---|---|---:|---:|---:|---:|---:|---:|---:|']
+    for scope in scopes:
+        for pair in comparison['pairs']:
+            current, reference = (indexed[(*scope, pair[name])] for name in ('current', 'reference'))
+            bases = [indexed[(*scope, comparison['pairs'][0][name])] for name in ('current', 'reference')]
+            for metric, _ in METRICS:
+                current_gain, reference_gain = current[metric] - bases[0][metric], reference[metric] - bases[1][metric]
+                records.append(dict(mode=scope[0], domain=scope[1], difficulty=scope[2],
+                    condition=pair['condition'], seed=pair['seed'], metric=metric,
+                    evaluation_settings=current['evaluation_settings'], current=current[metric],
+                    reference=reference[metric], delta=current[metric] - reference[metric],
+                    current_gain_over_frozen=current_gain, reference_gain_over_frozen=reference_gain,
+                    gain_delta=current_gain - reference_gain))
+            if scope[2] == 'all' and (scope[1] == 'overall' or (scope[0] == 'independent_exploration'
+                    and scope[1] in ('in_distribution', 'distribution_shift_macro'))):
+                a, b = current['pareto_membership_fraction'], reference['pareto_membership_fraction']
+                x, y = current['combined_score'], reference['combined_score']
+                seed = pair['seed'] if pair['seed'] is not None else '—'
+                lines.append(f"| {scope[0]} | {scope[1]} | `{pair['condition']}` | {seed} | "
+                             f'{a:.1%} | {b:.1%} | {(a-b)*100:+.1f} | {x:.3f} | {y:.3f} | {x-y:+.3f} |')
+    write_csv(output/'paired_comparison.csv', records)
+    lines.extend(['', 'S is the fraction of requested slots filled by distinct exact Pareto paths.',
+                  'See [all six metrics and gains over each frozen baseline](paired_comparison.csv).'])
+    (output/'paired_comparison.md').write_text('\n'.join(lines)+'\n')
+
+
+def main(run=None, output=None, *, model=None, compare_run=None, no_plots=False):
+    run = default_run() if run is None else run
     run = Path(run).expanduser().resolve()
-    output = Path(output).expanduser().resolve() if output else run/'combined_metrics_post_hoc_eval'
-    return run_analysis(run, output, load_evaluation(run))
+    default_output = 'combined_metrics_post_hoc_eval'
+    if compare_run is not None:
+        compare_run = Path(compare_run).expanduser().resolve()
+        if compare_run == run:
+            raise ValueError('Select a separate reference run')
+        default_output += f'_vs_{compare_run.name}'
+    destination = Path(output).expanduser() if output is not None else Path(default_output)
+    output = (run / destination).resolve()
+    if not output.is_relative_to(run):
+        raise ValueError('Post-hoc output must be inside the selected run directory')
+    evaluation = load_evaluation(run, model=model)
+    comparison = None
+    if compare_run is not None:
+        evaluation, comparison = pair_evaluations(evaluation, load_evaluation(compare_run), run, compare_run)
+    with artifact_environment(run, capture_console=False):
+        return run_analysis(run, output, evaluation, plots=not no_plots, comparison=comparison)
 
 
-def run_analysis(run, output, evaluation, *, include_setting_tables=False):
+def run_analysis(run, output, evaluation, *, include_setting_tables=False, plots=True, comparison=None):
     config, agents, condition, graphs, tasks, sources, hashes = evaluation
     output.mkdir(parents=True, exist_ok=True)
     # Refresh only this generated analysis log; original experiment logs are untouched.
@@ -699,7 +841,7 @@ def run_analysis(run, output, evaluation, *, include_setting_tables=False):
                       **{'reward_value__'+key: value for key, value in row['reward_values'].items()}} for row in rows]
         write_csv(output/'task_metrics.csv', flat_rows)
         correlations, correlation_strata = compute_reward_correlations(rows, config['modes'])
-        report_reward_correlations(correlations, config['modes'], output)
+        report_reward_correlations(correlations, config['modes'], output, plots=plots)
         write_csv(output/'reward_metric_correlations.csv', correlations)
         write_json(output/'reward_metric_correlations.json', correlations)
         write_json(output/'correlation_stratum_observations.json', correlation_strata)
@@ -715,10 +857,15 @@ def run_analysis(run, output, evaluation, *, include_setting_tables=False):
             pareto_path_count=len(item['instance']['pareto']), distinct_front_vectors=len(item['front']))
             for key, item in prepared.items()}
         write_json(output/'normalization.json', normalization)
-        plot_comparisons(summary, fractions, agents, condition, config['modes'], output)
-        plot_stratum_ranks(stratum_fractions, agents, condition, config['modes'], output)
+        if plots:
+            plot_comparisons(summary, fractions, agents, condition, config['modes'], output)
+            plot_stratum_ranks(stratum_fractions, agents, condition, config['modes'], output)
+        if comparison is not None:
+            write_paired_comparison(output, summary, comparison)
         if any(file_hash(path) != hashes[name] for name, path in sources.items()):
             raise ValueError('An original evaluation artifact changed during analysis')
+        provenance = ({'checkpoints': json.loads(sources['evaluation_manifest.json'].read_text())['checkpoints']}
+                      if comparison is None else comparison)
         write_json(output/'manifest.json', dict(
             created_at=datetime.now(ZoneInfo('America/New_York')).isoformat(),
             run=str(run), sources={name: dict(path=str(path), sha256=hashes[name]) for name, path in sources.items()},
@@ -733,8 +880,7 @@ def run_analysis(run, output, evaluation, *, include_setting_tables=False):
             pareto_membership_definition='Unique valid returned ordered paths in saved Pareto path set divided by requested k',
             jaccard_representation='directed edge sets', tie_policy='fractional credit across occupied rank positions',
             tie_tolerance=TIE_TOLERANCE, graph_truth='Original saved Pareto path membership; never recomputed',
-            checkpoints=json.loads(sources['evaluation_manifest.json'].read_text())['checkpoints'],
-            python=sys.executable))
+            python=sys.executable, **provenance))
         print(f'Exported {len(rows)} task scores, {len(rank_rows)} rank rows and '
               f'{len(list((output/"plots").rglob("*.png")))} bar-chart figures (PNG and SVG).')
     return output
@@ -742,7 +888,13 @@ def run_analysis(run, output, evaluation, *, include_setting_tables=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run', type=Path, default=DEFAULT_RUN)
-    parser.add_argument('--output', type=Path)
+    parser.add_argument('--run', type=Path, help='Completed run (defaults to the latest local MOO run)')
+    parser.add_argument('--output', type=Path, help='Output path inside the selected run')
+    parser.add_argument('--model', help='Model name when the run contains multiple comparisons')
+    parser.add_argument('--compare-run', type=Path, help='Rescore matching checkpoint pairs jointly with this completed run')
+    parser.add_argument('--no-plots', action='store_true', help='Write scores and tables without rendering plots')
     args = parser.parse_args()
-    main(args.run, args.output)
+    try:
+        main(args.run, args.output, model=args.model, compare_run=args.compare_run, no_plots=args.no_plots)
+    except (ValueError, FileNotFoundError) as error:
+        parser.error(str(error))

@@ -23,6 +23,7 @@ from ..model_defaults import DEFAULT_MODEL, INKLING_MODEL, INKLING_REVISION
 from ..pipeline_timing import PipelineTiming
 from ..reporting import Progress, training_model_report
 from ..run_artifacts import artifact_environment, model_slug, new_run_directory
+from . import RUNS_ROOT
 from .moo_rewards import COMBINATIONS, options
 
 base, graphs, MODULE = runner.base, runner.graphs, runner.MODULE
@@ -44,7 +45,12 @@ LORA_PRESETS = {
 def parser():
     # Reuse the exact CLI, including argument types, defaults and aliases.
     command = shaping_experiment.parser()
+    command.set_defaults(runs_root=RUNS_ROOT)
     for action in command._actions:
+        if action.dest == 'runs_root':
+            action.help = 'Parent directory named runs for new timestamped MOO runs'
+        if action.dest == 'output':
+            action.help = 'Exact runs/YYYYMMDDHHMMSS directory or an existing legacy run'
         if action.dest in PROFILE and action.help:
             action.help = re.sub(r'\s*\[(?:experiment )?default:.*\]\s*$', '', action.help)
             action.help += f' [experiment default: {PROFILE[action.dest]}]'
@@ -78,6 +84,8 @@ def resolve(args):
     if len(saved_files) > 1:
         raise ValueError('Multiple models share this run; select --model')
     saved = json.loads(saved_files[0].read_text()) if saved_files else None
+    if output is not None and output.parent.name == 'full_runs' and saved is None:
+        raise ValueError('New MOO runs require a runs/YYYYMMDDHHMMSS output directory')
     if args.mode == 'eval' and saved is None:
         raise ValueError('--mode eval requires a saved MOO reward experiment')
     selected = explicit.get('rewards', (saved or {}).get('rewards', COMBINATIONS))
@@ -124,7 +132,7 @@ def resolve(args):
                 continue
             setattr(temp, key, value)
     if output is None:
-        temp.output = new_run_directory(base.resolve_path(args.runs_root), prefix='moo_rewards_run_')
+        temp.output = new_run_directory(base.resolve_path(args.runs_root), prefix='')
     temp.mode = 'prepare'
     # Reuse graph/model validation while keeping the experiment's own saved state.
     temp.shaping = 'none'
@@ -209,6 +217,7 @@ def launch_summary(args, settings, output, training, evaluation, existing, argv=
         planned_evaluation_tasks=(len(training) + 1) * settings['eval_graphs']
                                  * settings['eval_repetitions'] * len(evaluation['modes']),
         evaluation_modes=evaluation['modes'], frozen_base_comparison=True,
+        post_hoc_enabled=args.mode in ('all', 'eval'),
         plots_enabled=not args.no_plots,
         resolved_settings=settings,
     )
@@ -225,7 +234,7 @@ def launch(args, argv=None):
             training_configs=dict(training),evaluation_config=evaluation,
             note='Selected additive rewards use normalize=true and weight_by_valid=true.'),indent=2,default=str))
         return
-    output.mkdir(parents=True,exist_ok=True)
+    output.mkdir(parents=True, exist_ok=args.output is not None)
     trained=output/f'{model_slug(c["model"])}_trained'/'moo_rewards'
     status='failed'
     with artifact_environment(output,trained/'logs') as environment:
@@ -235,7 +244,7 @@ def launch(args, argv=None):
                 print(f"Command: {summary['command']}", flush=True)
             print(json.dumps(summary, indent=2, default=str), flush=True)
             with timing.component('Dependencies'):
-                if args.mode in ('all', 'train'):
+                if args.mode in ('all', 'train', 'eval'):
                     from pymoo.indicators.igd_plus import IGDPlus
                     from pymoo.indicators.hv import HV
                     if c['hypervolume_backend'] == 'moocore':
@@ -305,6 +314,14 @@ def launch(args, argv=None):
                         command=[sys.executable,'-m',MODULE+'.eval_shaping',stage,'--config',str(eval_path)]
                         if stage=='summarize' and args.no_plots:command.append('--no-plots')
                         base.execute(command,Path(evaluation['output'])/'logs'/f'{stage}.log')
+                with timing.component('Post-hoc MOO reward evaluation'):
+                    command = [sys.executable, '-m', MODULE+'.experiment_moo_rewards.combined_metrics_post_hoc_eval',
+                               '--run', str(output), '--model', c['model']]
+                    if len(list(output.glob('*_trained/moo_rewards/launch_config.json'))) > 1:
+                        command.extend(['--output', str(Path(evaluation['output'])/'combined_metrics_post_hoc_eval')])
+                    if args.no_plots:
+                        command.append('--no-plots')
+                    base.execute(command, Path(evaluation['output'])/'logs/post_hoc.log')
             print(f'Finished MOO reward {args.mode}: {output}',flush=True)
             status='completed'
         except KeyboardInterrupt:
@@ -327,7 +344,7 @@ def main():
         launch(args, argv=sys.argv[1:])
     except KeyboardInterrupt:
         command.exit(130, 'MOO reward experiment interrupted\n')
-    except (ValueError, FileNotFoundError, ImportError, AttributeError) as error:
+    except (ValueError, FileNotFoundError, FileExistsError, ImportError, AttributeError) as error:
         command.exit(2, f'experiment_moo_rewards.sh: {error}\n')
 
 

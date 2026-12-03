@@ -52,7 +52,7 @@ class Scripted:
 
 
 def test_default_plan_has_eight_paired_conditions(tmp_path):
-    output = tmp_path/'full_runs/run_20260101120000'
+    output = tmp_path/'runs/20260101120000'
     args = experiment.parser().parse_args(['--dry-run', '--output', str(output),
                                            '--training-seeds', '17,29'])
     root, settings, _ = experiment.resolve(args)
@@ -76,7 +76,7 @@ def test_default_plan_has_eight_paired_conditions(tmp_path):
 
 
 def test_configuration_reuse_and_immutability(tmp_path):
-    output = tmp_path/'full_runs/run_20260101120000'
+    output = tmp_path/'runs/20260101120000'
     flags = ['--dry-run', '--output', str(output), '--steps', '6']
     root, settings, _ = experiment.resolve(experiment.parser().parse_args(flags))
     saved = root/f'{experiment.model_slug(settings["model"])}_trained/moo_rewards/launch_config.json'
@@ -90,7 +90,7 @@ def test_configuration_reuse_and_immutability(tmp_path):
 
 
 def test_selected_rewards_are_saved_and_immutable(tmp_path):
-    output = tmp_path/'full_runs/moo_rewards_run_20260101120000'
+    output = tmp_path/'runs/20260101120000'
     parser = experiment.parser()
     flags = ['--output', str(output)]
     chosen = ['valid', 'valid+hypervolume__weighted']
@@ -113,7 +113,7 @@ def test_selected_rewards_are_saved_and_immutable(tmp_path):
 def test_inkling_lora_preset_in_all_training_configs(tmp_path, preset, alpha, layers, experts):
     from ..model_defaults import INKLING_MODEL, INKLING_REVISION
 
-    output = tmp_path/'full_runs/moo_rewards_run_20260101120000'
+    output = tmp_path/'runs/20260101120000'
     flags = ['--model', 'inkling-mini', '--lora', preset, '--output', str(output)]
     parser = experiment.parser()
     root, settings, _ = experiment.resolve(parser.parse_args(flags))
@@ -139,7 +139,9 @@ def test_shell_dry_run():
     result = subprocess.run([str(script), '--python', sys.executable, '--dry-run'],
                             text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert len(json.loads(result.stdout)['training_configs']) == 8
+    plan = json.loads(result.stdout)
+    assert len(plan['training_configs']) == 8
+    assert Path(plan['output']).parent == experiment.RUNS_ROOT
 
 
 def test_additive_returns_reach_rollouts_and_keep_original_score():
@@ -220,7 +222,7 @@ def test_cpu_evaluation_pairs_selected_conditions(tmp_path, selected):
     from ..policy import ConstrainedPolicy
     from ..tests.helpers import tiny_model, ByteTokenizer
 
-    root = tmp_path/'full_runs/run_20260101120000'
+    root = tmp_path/'runs/20260101120000'
     selection_flags = ['--rewards', *selected] if selected else []
     args = experiment.parser().parse_args(['--mode', 'prepare', '--output', str(root),
         '--model', 'Synthetic/Moo', '--revision', '0'*40,
@@ -303,6 +305,9 @@ def test_shared_cli_options_match_experiment_shaping():
         actual = moo._option_string_actions[flag]
         assert type(actual) is type(expected), flag
         for attribute in ('dest', 'nargs', 'type', 'default', 'const', 'required', 'choices'):
+            if (flag, attribute) == ('--runs-root', 'default'):
+                assert actual.default == experiment.RUNS_ROOT
+                continue
             assert getattr(actual, attribute) == getattr(expected, attribute), (flag, attribute)
 
 
@@ -316,18 +321,30 @@ def test_fixed_condition_selectors_rejected_like_shaping(flags):
         experiment.resolve(experiment.parser().parse_args(['--dry-run', *flags]))
 
 
-def test_default_output_has_moo_rewards_prefix(tmp_path):
-    args = experiment.parser().parse_args(['--dry-run', '--runs-root', str(tmp_path/'full_runs')])
+def test_custom_runs_root_and_training_paths_are_timestamped(tmp_path):
+    args = experiment.parser().parse_args(['--dry-run', '--runs-root', str(tmp_path/'runs')])
     root, settings, _ = experiment.resolve(args)
-    assert root.parent == tmp_path/'full_runs'
-    assert root.name.startswith('moo_rewards_run_')
-    assert len(root.name.removeprefix('moo_rewards_run_')) == 14
+    assert root.parent == tmp_path/'runs'
+    assert root.name.isdigit() and len(root.name) == 14
     _, training, evaluation = experiment.configurations(root, settings)
     for path, config in training:
         assert Path(path).is_relative_to(root)
         assert Path(config['output']).is_relative_to(root)
     assert Path(evaluation['output']).is_relative_to(root)
     assert not root.exists()
+
+
+def test_legacy_moo_run_remains_selectable(tmp_path):
+    parser = experiment.parser()
+    legacy = tmp_path/'full_runs/moo_rewards_run_20260101120000'
+    flags = ['--dry-run', '--output', str(legacy)]
+    with pytest.raises(ValueError, match='New MOO runs require'):
+        experiment.resolve(parser.parse_args(flags))
+    _, settings, _ = experiment.resolve(parser.parse_args(['--dry-run']))
+    launch = legacy/f'{experiment.model_slug(settings["model"])}_trained/moo_rewards/launch_config.json'
+    launch.parent.mkdir(parents=True)
+    launch.write_text(json.dumps(settings))
+    assert experiment.resolve(parser.parse_args([*flags, '--mode', 'eval'])) == (legacy, settings, True)
 
 
 def test_runtime_limited_default_profile():
@@ -380,7 +397,7 @@ def test_fixed_graph_flags_are_honored_without_curriculum():
 
 
 def test_saved_curricula_preserved_when_flags_omitted(tmp_path):
-    output = tmp_path/'full_runs/moo_rewards_run_20260101120000'
+    output = tmp_path/'runs/20260101120000'
     args = experiment.parser().parse_args(['--dry-run', '--output', str(output),
                                            '--curriculum-graph', '--curriculum-k', '1,3,5'])
     _, settings, _ = experiment.resolve(args)
@@ -393,7 +410,7 @@ def test_saved_curricula_preserved_when_flags_omitted(tmp_path):
 
 
 def test_launch_parameters_printed_and_logged_before_work(tmp_path, monkeypatch, capsys):
-    root = tmp_path/'a path with spaces/full_runs/moo_rewards_run_20260101120000'
+    root = tmp_path/'a path with spaces/runs/20260101120000'
     flags = ['--mode', 'prepare', '--output', str(root), '--steps', '6',
              '--train-graphs', '3', '--validation-graphs', '1', '--no-plots']
     args = experiment.parser().parse_args(flags)
@@ -416,7 +433,7 @@ def test_launch_parameters_printed_and_logged_before_work(tmp_path, monkeypatch,
 
 
 def test_dry_run_includes_parameters_without_creating_output(tmp_path, capsys):
-    root = tmp_path/'full_runs/moo_rewards_run_20260101120000'
+    root = tmp_path/'runs/20260101120000'
     flags = ['--dry-run', '--output', str(root), '--curriculum-k', '1,3,5']
     experiment.launch(experiment.parser().parse_args(flags), argv=flags)
     plan = json.loads(capsys.readouterr().out)
@@ -426,6 +443,24 @@ def test_dry_run_includes_parameters_without_creating_output(tmp_path, capsys):
     assert summary['resolved_settings'] == plan['settings']
     assert summary['frozen_base_comparison'] is True
     assert not root.exists()
+
+
+@pytest.mark.parametrize('mode', ['all', 'eval'])
+def test_launcher_runs_post_hoc_after_evaluation(tmp_path, monkeypatch, mode):
+    root = tmp_path/'runs/20260101120000'
+    parser = experiment.parser()
+    flags = ['--output', str(root), '--rewards', 'valid', '--no-plots']
+    monkeypatch.setattr(experiment.base, 'dependencies', lambda *a: None)
+    monkeypatch.setattr(experiment.base, 'make_data', lambda *a: None)
+    calls = []
+    monkeypatch.setattr(experiment.base, 'execute', lambda command, log: calls.append(command))
+    if mode == 'eval':
+        experiment.launch(parser.parse_args([*flags, '--mode', 'prepare']))
+        assert calls == []
+    experiment.launch(parser.parse_args([*flags, '--mode', mode]))
+    assert [command[3] for command in calls if command[2].endswith('.eval_shaping')] == ['prepare', 'run', 'summarize']
+    assert calls[-1][2].endswith('.combined_metrics_post_hoc_eval')
+    assert calls[-1][-1] == '--no-plots'
 
 
 @pytest.mark.parametrize('solver', ['dijkstra', 'exhaustive', 'paretoset'])

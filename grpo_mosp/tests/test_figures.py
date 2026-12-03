@@ -174,7 +174,7 @@ def test_moo_launcher_exports_training_figures_for_every_reward(tmp_path, monkey
     from ..experiment_moo_rewards import experiment_moo_rewards as experiment
     from ..experiment_moo_rewards.moo_rewards import COMBINATIONS
 
-    root = tmp_path/'full_runs/run_20260101120000'
+    root = tmp_path/'runs/20260101120000'
     args = experiment.parser().parse_args(['--mode', 'train', '--output', str(root)]
                                           + (['--no-plots'] if skip_plots else []))
     monkeypatch.setattr(experiment.base, 'dependencies', lambda *a: None)

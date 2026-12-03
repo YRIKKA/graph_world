@@ -258,14 +258,15 @@ the seven conditions, overrides, saved-run reuse and output locations.
 runs eight terminal-reward conditions with one frozen reference. Use
 `--dry-run` to inspect the plan and the
 [post-hoc evaluator](../experiment_moo_rewards/combined_metrics_post_hoc_eval.py)
-to rescore saved predictions.
+to rescore saved predictions. New runs live under
+`experiment_moo_rewards/runs/YYYYMMDDHHMMSS/`.
 
 [`run_mosp.sh`](../run_mosp.sh) provides `prepare`, `train`, `eval`, and `all` modes
 with CLI controls for graph counts/ranges, GRPO settings, per-graph traversal
 budgets and frozen-checkpoint comparisons. From `grpo_mosp/`, run `./run_mosp.sh --help`. See [RUN_MOSP.md](RUN_MOSP.md) for
 complete examples and parameter meanings; `--dry-run` prints the resolved plan.
 
-New launcher runs write all training/evaluation artifacts under
+New `run_mosp.sh` runs write all training/evaluation artifacts under
 `full_runs/run_YYYYMMDDHHMMSS/`, including graph PNGs, logs, model caches
 and temporary files. Every saved train/validation/test graph is rendered through
 the parent graph-world `plot_graph` implementation with all edge costs displayed.

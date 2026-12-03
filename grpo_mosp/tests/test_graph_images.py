@@ -99,5 +99,10 @@ def test_moo_prefixed_run_preserves_timestamp_and_validation(tmp_path):
     assert output.name == 'moo_rewards_run_20261113123015'
     assert validate_run_directory(output) == output
     assert figure_root({}, output/'Model_trained/moo_rewards/valid/runs/seed-17') == output/'figures'
+    current = new_run_directory(tmp_path/'runs', now=now, prefix='')
+    assert current == tmp_path/'runs/20261113123015'
+    assert validate_run_directory(current) == current
+    assert figure_root({}, current/'Model_trained/moo_rewards/valid/runs/seed-17') == current/'figures'
+    assert figure_root({}, current/'comparisons/Model/moo_rewards') == current/'figures'
     with pytest.raises(ValueError):
         validate_run_directory(tmp_path/'full_runs/moo_rewards_run_20261313123015')
