@@ -65,13 +65,26 @@ intervals use a 95% normal approximation across task means, with a separate
 variance estimate for each cell. Repeated COAs for the same task contribute to
 its mean. Cells with fewer than two tasks have no confidence interval.
 
-The runner invokes `grpo_mosp/combined_metrics_post_hoc_eval.py --cage-run`
-and saves the COA analysis under `cage_metrics/coa/`. It computes validity,
-IGD+, hypervolume ratio, minimum Jaccard distance, observed Pareto membership,
-and the combined score. The three minimized objectives are compromise,
-service disruption, and restoration costs. The analysis pools observed
-outcomes across all conditions for each task to form its reference front.
-These metrics depend on the conditions included in the pool.
+The runner invokes `coa_metrics_cage.py` and writes CSVs and figures under
+`cage_metrics/coa_cage/`. Summary CSVs report aggregates per condition and
+per opponent and horizon. Task and attempt CSVs retain individual results.
+
+- Quality includes mean and best-of-k official return, operational downtime
+  turns, privileged compromise turns on the operational server, and restores.
+- Decision diversity includes mean pairwise distance over aligned turns and
+  the percentage of pairs with less than 10% differing turns. Sleep and Monitor
+  count as one action family, and all decoys count as another. Branch runs also
+  report decision distance after the forced branch action. Pairwise results
+  require at least two COAs and, for the branch statistic, a remaining turn.
+- Minimum Jaccard and terminal validity retain their directed-transition and
+  operational-server definitions.
+- Raw hypervolume scores the mean defensive cost vector across the COAs of
+  each model, setting, and task. For T turns, the common reference in
+  compromise, disruption, and restoration order is `(4.8T, 10T, T)`. The
+  task CSV records the mean costs and reference coordinates. Raw volume
+  depends on the episode horizon, so use the by-horizon summary for comparisons.
+- The attempt CSV records generation time and tokens for model calls. Replayed
+  turns carry no additional generation cost.
 
 To recompute reports from saved outputs, run
 `grpo_mosp/experiment_cage/run_cage.sh --metrics-only PATH_TO_RUN`.

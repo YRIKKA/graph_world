@@ -28,7 +28,7 @@ from grpo_mosp.experiment_cage.cage import (
 from grpo_mosp.experiment_cage.diversity import (
     DIVERSITY_STRATEGIES, STRATEGY_PROFILES, action_key, branch_point, coa_guidance,
 )
-from grpo_mosp.experiment_cage.metrics import COST_FIELDS, report, reward_costs
+from grpo_mosp.experiment_cage.metrics import COST_FIELDS, OPERATIONAL_FIELDS, operational_success, report, turn_costs
 from grpo_mosp.experiment_mosp.inference import CompletionBackend, EFFORTS, supported_efforts
 from grpo_mosp.run_artifacts import console_log
 
@@ -201,6 +201,14 @@ def choose_action(runtime, messages, menu, args, generation_seed):
                            reasoning=reasoning)
 
 
+def generation_tokens(response):
+    stages = [response]
+    if response.get("reasoning") is not None:
+        stages.append(response["reasoning"])
+    counts = [(stage.get("usage") or {}).get("total_tokens") for stage in stages]
+    return sum(counts) if all(type(count) is int and count >= 0 for count in counts) else None
+
+
 def play_episode(simulator, task, runtime, args, attempt, write_turn, *,
                  guidance="", prefix=(), excluded_actions=()):
     env = simulator.start(task)
@@ -209,6 +217,7 @@ def play_episode(simulator, task, runtime, args, attempt, write_turn, *,
         menu = blue_actions(env)
         observation = blue_observation(env)
         generation_seed = None
+        seconds, tokens = 0.0, 0
         replayed = turn <= len(prefix)
         decision_guidance = guidance
         if replayed:
@@ -230,15 +239,20 @@ def play_episode(simulator, task, runtime, args, attempt, write_turn, *,
                 )
             messages = messages_for(observation, choices, history, turn, args.history_turns, decision_guidance)
             generation_seed = seed_for(args.seed, task.task_id, attempt, turn)
+            started = time.perf_counter()
             action_id, response = choose_action(runtime, messages, choices, args, generation_seed)
+            seconds = time.perf_counter() - started
+            tokens = generation_tokens(response)
 
         action = menu[action_id]
         _, reward, done, _ = env.step(action_id)
+        costs, operational = turn_costs(env)
         record = dict(turn=turn, seed=generation_seed, observation=observation, action=action,
                       model_output=response, reward=float(reward), next_observation=blue_observation(env),
                       done=bool(done), replayed=replayed, guidance=decision_guidance or None,
-                      reward_costs=dict(zip(COST_FIELDS, reward_costs(env), strict=True)))
-        if replayed and any(record[field] != expected[field] for field in ("reward", "next_observation", "done")):
+                      reward_costs=costs, operational=operational,
+                      generation_seconds=seconds, generation_tokens=tokens)
+        if replayed and any(record[field] != expected[field] for field in ("reward", "next_observation", "done", "reward_costs", "operational")):
             raise RuntimeError(f"CAGE replay changed the outcome at turn {turn}")
         records.append(record)
         write_turn(record)
@@ -247,7 +261,7 @@ def play_episode(simulator, task, runtime, args, attempt, write_turn, *,
             for host in record["next_observation"] if host["activity"] != "None" or host["compromised"] != "No"
         )
         history.append(f"{turn}: {action['action']} {action['hostname'] or ''} -> {active or 'no alerts'}")
-    return records
+    return records, operational_success(env)
 
 
 def evaluate_condition(simulator, tasks, runtime, args, directory, diversity_strategy):
@@ -270,8 +284,10 @@ def evaluate_condition(simulator, tasks, runtime, args, directory, diversity_str
                     print(json_text(dict(task_id=task.task_id, attempt=attempt, **record)), file=turns)
                     print(json_text(record, pretty=True))
 
-                rollout = play_episode(simulator, task, runtime, args, attempt, write_turn,
-                                       guidance=guidance, prefix=prefix, excluded_actions=excluded_actions)
+                rollout, success = play_episode(
+                    simulator, task, runtime, args, attempt, write_turn,
+                    guidance=guidance, prefix=prefix, excluded_actions=excluded_actions,
+                )
                 trace = [turn["action"] for turn in rollout]
                 total = math.fsum(turn["reward"] for turn in rollout)
                 if diversity_strategy == "branch":
@@ -286,8 +302,13 @@ def evaluate_condition(simulator, tasks, runtime, args, directory, diversity_str
                 signature = tuple(map(action_key, trace))
                 duplicate_of = selected.get(signature)
                 costs = {key: math.fsum(turn["reward_costs"][key] for turn in rollout) for key in COST_FIELDS}
+                operational = {key: sum(turn["operational"][key] for turn in rollout) for key in OPERATIONAL_FIELDS}
+                tokens = [turn["generation_tokens"] for turn in rollout]
                 record = dict(task_id=task.task_id, attempt=attempt, episode_return=total, reward_costs=costs,
-                              duplicate_of=duplicate_of, ordered_trace=trace, profile=profile,
+                              operational=operational,
+                              generation_seconds=math.fsum(turn["generation_seconds"] for turn in rollout),
+                              generation_tokens=sum(tokens) if None not in tokens else None,
+                              success=success, duplicate_of=duplicate_of, ordered_trace=trace, profile=profile,
                               branch_turn=point, branch_reason=point_reason)
                 print(json_text(record), file=attempts)
                 returns.append(total)
@@ -355,8 +376,8 @@ def run(args, efforts, models, tasks, directory):
 def report_run(directory, checkout):
     report(directory)
     command = [
-        sys.executable, "-B", "-m", "grpo_mosp.combined_metrics_post_hoc_eval",
-        "--cage-run", str(directory), "--cage-checkout", str(checkout.resolve()),
+        sys.executable, "-B", "-m", "grpo_mosp.experiment_cage.coa_metrics_cage",
+        "--run", str(directory), "--cage-checkout", str(checkout.resolve()),
     ]
     with subprocess.Popen(command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True) as analysis:

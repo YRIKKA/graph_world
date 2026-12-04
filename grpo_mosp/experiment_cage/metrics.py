@@ -14,6 +14,8 @@ from .cage import EPISODES_PER_CELL, HORIZONS, OPPONENTS
 CELLS = tuple(product(HORIZONS, OPPONENTS))
 Z95 = NormalDist().inv_cdf(0.975)
 COST_FIELDS = ("compromise", "service_disruption", "restoration")
+RESOURCE_FIELDS = ("generation_seconds", "generation_tokens")
+OPERATIONAL_FIELDS = ("operational_down_turns", "operational_compromised_turns", "restores")
 
 
 def read_jsonl(path):
@@ -55,14 +57,32 @@ def load_attempts(path, tasks, k):
     return groups
 
 
-def reward_costs(env):
+def reward_costs(env, breakdown=None):
     """Read the simulator's actual state penalties and executed action cost."""
-    breakdown = env.get_reward_breakdown("Blue")
+    if breakdown is None:
+        breakdown = env.get_reward_breakdown("Blue")
     return (
         -math.fsum(host.confidentiality for host in breakdown.values()),
         -math.fsum(host.availability for host in breakdown.values()),
         -float(env.get_last_action("Blue").cost),
     )
+
+
+def turn_costs(env):
+    breakdown = env.get_reward_breakdown("Blue")
+    costs = dict(zip(COST_FIELDS, reward_costs(env, breakdown), strict=True))
+    server = breakdown["Op_Server0"]
+    operational = dict(
+        operational_down_turns=int(server.availability < 0),
+        operational_compromised_turns=int(server.confidentiality < 0),
+        restores=int(costs["restoration"] > 0),
+    )
+    return costs, operational
+
+
+def operational_success(env):
+    server = env.get_reward_breakdown("Blue")["Op_Server0"]
+    return server.confidentiality == 0 and server.availability == 0
 
 
 def interval(center, se):

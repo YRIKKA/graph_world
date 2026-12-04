@@ -901,9 +901,8 @@ if __name__ == '__main__':
         if args.cage_run:
             if args.model or args.compare_run:
                 parser.error('--model and --compare-run apply to MOO runs')
-            from grpo_mosp.experiment_cage.coa_metrics import analyze
-            analyze(args.cage_run.resolve(), args.output, args.cage_checkout, no_plots=args.no_plots,
-                    minimum_jaccard=minimum_jaccard)
+            from grpo_mosp.experiment_cage.coa_metrics_cage import analyze
+            analyze(args.cage_run.resolve(), args.output, args.cage_checkout, no_plots=args.no_plots)
         else:
             main(args.run, args.output, model=args.model, compare_run=args.compare_run, no_plots=args.no_plots)
     except (ValueError, FileNotFoundError) as error:
